@@ -69,5 +69,25 @@ export function migrateOverlayDb(db: CatalogDb): void {
     CREATE TABLE IF NOT EXISTS nsfw_dismissal (
       file_id TEXT PRIMARY KEY
     );
+    CREATE TABLE IF NOT EXISTS edit_project (
+      file_id TEXT PRIMARY KEY,
+      revision INTEGER NOT NULL DEFAULT 1,
+      document_json TEXT NOT NULL,
+      has_edits INTEGER NOT NULL DEFAULT 0,
+      updated_at INTEGER NOT NULL
+    );
+  `);
+}
+
+export function migrateCatalogExtras(db: CatalogDb): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS audit_event (
+      id TEXT PRIMARY KEY,
+      time INTEGER NOT NULL,
+      profile_id TEXT NOT NULL,
+      action TEXT NOT NULL,
+      file_id TEXT,
+      detail_json TEXT
+    );
   `);
 }

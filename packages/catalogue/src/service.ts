@@ -5,6 +5,8 @@ import {
   newId,
   type AlbumSummary,
   type CollectionSummary,
+  type EditDocument,
+  type ExportMode,
   type ItemDetail,
   type ItemSummary,
   type QueryFilter,
@@ -57,6 +59,20 @@ import {
   sweepExpired,
   trashFiles,
 } from "./trash.js";
+import { findExactDuplicates, pickKeeper, type DuplicateGroup } from "./duplicates.js";
+import {
+  ensureEditedRender,
+  exportEdited,
+  getEditProject,
+  invalidateFileCaches,
+  repairInPlace,
+  revertEditProject,
+  rotateInPlace,
+  saveEditProject,
+  straightenInPlace,
+} from "./edit.js";
+import { exportLibraryPackage } from "./exportLibrary.js";
+import { applyOrganizePlan, buildOrganizePlan, type OrganizeMode, type OrganizePlan } from "./organize.js";
 import { ingestUploadFile } from "./upload.js";
 import { stopAllWatches, stopWatch, watchMount } from "./watch.js";
 
@@ -647,6 +663,185 @@ export class CatalogService {
     return batch;
   }
 
+  // —— Phase 5 editor ——
+  getEdit(profileId: string, fileId: string) {
+    return getEditProject(this.getOverlayDb(profileId), fileId);
+  }
+
+  saveEdit(profileId: string, fileId: string, document: EditDocument) {
+    return saveEditProject(this.getOverlayDb(profileId), fileId, document);
+  }
+
+  revertEdit(profileId: string, fileId: string): void {
+    revertEditProject(this.getOverlayDb(profileId), fileId);
+  }
+
+  async exportEdit(
+    profileId: string,
+    catalogId: string,
+    fileId: string,
+    mode: ExportMode,
+  ): Promise<{ path: string; mode: ExportMode }> {
+    const info = this.catalogInfo(catalogId);
+    if (!info || info.offline) throw Object.assign(new Error("offline"), { code: "invalid" });
+    const row = this.getCatalogDb(catalogId)
+      .prepare(`SELECT relative_path, is_raw FROM file WHERE id = ?`)
+      .get(fileId) as { relative_path: string; is_raw: number } | undefined;
+    if (!row) throw Object.assign(new Error("not_found"), { code: "not_found" });
+    const project = getEditProject(this.getOverlayDb(profileId), fileId);
+    const source = path.join(info.rootPath, row.relative_path);
+    return exportEdited({
+      sourcePath: source,
+      document: project.document,
+      mode,
+      rootPath: info.rootPath,
+      relativePath: row.relative_path,
+      isRaw: !!row.is_raw,
+    });
+  }
+
+  async rotateFile(
+    profileId: string,
+    catalogId: string,
+    fileId: string,
+    degrees: 90 | 180 | 270,
+  ): Promise<void> {
+    const info = this.catalogInfo(catalogId);
+    if (!info) throw Object.assign(new Error("not_found"), { code: "not_found" });
+    const row = this.getCatalogDb(catalogId)
+      .prepare(`SELECT relative_path, is_raw, kind FROM file WHERE id = ?`)
+      .get(fileId) as { relative_path: string; is_raw: number; kind: string } | undefined;
+    if (!row || row.is_raw || row.kind !== "photo") {
+      throw Object.assign(new Error("unsupported"), { code: "invalid" });
+    }
+    const abs = path.join(info.rootPath, row.relative_path);
+    await rotateInPlace(abs, degrees);
+    invalidateFileCaches(this.getCatalogDb(catalogId), this.dataDir, catalogId, fileId);
+    this.audit(catalogId, profileId, "rotate", fileId, { degrees });
+  }
+
+  async straightenFile(
+    profileId: string,
+    catalogId: string,
+    fileId: string,
+    degrees: number,
+  ): Promise<void> {
+    const info = this.catalogInfo(catalogId);
+    if (!info) throw Object.assign(new Error("not_found"), { code: "not_found" });
+    const row = this.getCatalogDb(catalogId)
+      .prepare(`SELECT relative_path, is_raw, kind FROM file WHERE id = ?`)
+      .get(fileId) as { relative_path: string; is_raw: number; kind: string } | undefined;
+    if (!row || row.is_raw || row.kind !== "photo") {
+      throw Object.assign(new Error("unsupported"), { code: "invalid" });
+    }
+    const abs = path.join(info.rootPath, row.relative_path);
+    await straightenInPlace(abs, degrees);
+    invalidateFileCaches(this.getCatalogDb(catalogId), this.dataDir, catalogId, fileId);
+    this.audit(catalogId, profileId, "straighten", fileId, { degrees });
+  }
+
+  async repairFile(profileId: string, catalogId: string, fileId: string) {
+    const info = this.catalogInfo(catalogId);
+    if (!info) throw Object.assign(new Error("not_found"), { code: "not_found" });
+    const row = this.getCatalogDb(catalogId)
+      .prepare(`SELECT relative_path, is_raw, kind FROM file WHERE id = ?`)
+      .get(fileId) as { relative_path: string; is_raw: number; kind: string } | undefined;
+    if (!row || row.is_raw || row.kind !== "photo") {
+      throw Object.assign(new Error("unsupported"), { code: "invalid" });
+    }
+    const abs = path.join(info.rootPath, row.relative_path);
+    const result = await repairInPlace(abs);
+    if (result.ok) {
+      invalidateFileCaches(this.getCatalogDb(catalogId), this.dataDir, catalogId, fileId);
+      this.audit(catalogId, profileId, "repair", fileId, {});
+    }
+    return result;
+  }
+
+  async resolveEditedMedia(
+    catalogId: string,
+    profileId: string,
+    fileId: string,
+  ): Promise<{ path: string; contentType: string } | null> {
+    const info = this.catalogInfo(catalogId);
+    if (!info) return null;
+    const row = this.getCatalogDb(catalogId)
+      .prepare(`SELECT relative_path FROM file WHERE id = ? AND missing = 0`)
+      .get(fileId) as { relative_path: string } | undefined;
+    if (!row) return null;
+    const source = path.join(info.rootPath, row.relative_path);
+    const edited = await ensureEditedRender({
+      dataDir: this.dataDir,
+      catalogId,
+      fileId,
+      sourcePath: source,
+      overlay: this.getOverlayDb(profileId),
+    });
+    if (!edited) return null;
+    return { path: edited, contentType: "image/jpeg" };
+  }
+
+  // —— Phase 6 tools ——
+  scanDuplicates(catalogId: string): DuplicateGroup[] {
+    return findExactDuplicates(this.getCatalogDb(catalogId));
+  }
+
+  pickDuplicateKeeper(
+    catalogId: string,
+    fileIds: string[],
+    policy: "largest" | "oldest" | "newest",
+  ): string {
+    return pickKeeper(this.getCatalogDb(catalogId), fileIds, policy);
+  }
+
+  organizePlan(catalogId: string, mode: OrganizeMode): OrganizePlan {
+    return buildOrganizePlan(this.getCatalogDb(catalogId), mode);
+  }
+
+  organizeApply(profileId: string, catalogId: string, plan: OrganizePlan) {
+    const info = this.catalogInfo(catalogId);
+    if (!info || info.offline) throw Object.assign(new Error("offline"), { code: "invalid" });
+    const result = applyOrganizePlan({
+      catalogDb: this.getCatalogDb(catalogId),
+      rootPath: info.rootPath,
+      plan,
+      profileId,
+    });
+    this.onEvent({
+      type: "catalog.changed",
+      profileId,
+      revision: 0,
+      hints: ["move"],
+      reset: true,
+    });
+    return result;
+  }
+
+  exportLibrary(catalogId: string, outDir: string, fileIds?: string[]) {
+    const info = this.catalogInfo(catalogId);
+    if (!info) throw Object.assign(new Error("not_found"), { code: "not_found" });
+    return exportLibraryPackage({
+      catalogDb: this.getCatalogDb(catalogId),
+      rootPath: info.rootPath,
+      outDir,
+      fileIds,
+    });
+  }
+
+  private audit(
+    catalogId: string,
+    profileId: string,
+    action: string,
+    fileId: string,
+    detail: Record<string, unknown>,
+  ): void {
+    this.getCatalogDb(catalogId)
+      .prepare(
+        `INSERT INTO audit_event(id, time, profile_id, action, file_id, detail_json) VALUES (?, ?, ?, ?, ?, ?)`,
+      )
+      .run(newId(), Date.now(), profileId, action, fileId, JSON.stringify(detail));
+  }
+
   private sweepAll(): void {
     for (const [, overlay] of this.overlays) {
       sweepExpired(overlay, this.catalogs);
@@ -656,7 +851,7 @@ export class CatalogService {
   resolveMediaPath(
     catalogId: string,
     fileId: string,
-    variant: "original" | "thumb" | "preview",
+    variant: "original" | "thumb" | "preview" | "edited",
   ): { path: string; contentType: string } | null {
     const info = this.catalogInfo(catalogId);
     if (!info || info.offline) return null;

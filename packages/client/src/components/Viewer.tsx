@@ -170,6 +170,11 @@ export function Viewer({ items, index, onClose, onIndex, onChanged, canEdit = tr
             >
               {messages.clearGps}
             </button>
+            {item.kind === "photo" ? (
+              <a className="btn" href={`/editor/${item.id}`}>
+                Edit
+              </a>
+            ) : null}
           </div>
         </aside>
       </div>

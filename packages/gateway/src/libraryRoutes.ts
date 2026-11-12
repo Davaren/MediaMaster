@@ -1,4 +1,5 @@
 import type http from "node:http";
+import path from "node:path";
 import {
   apiError,
   newId,
@@ -337,6 +338,142 @@ export async function handleLibraryRoutes(opts: {
     const r = await workers.catalogue(`/recently-deleted/${id}`, {
       method: "DELETE",
       body: JSON.stringify({ profileId }),
+    });
+    send(res, r.status, await r.json());
+    return true;
+  }
+
+  // Editor
+  if (req.method === "GET" && pathname.match(/^\/api\/items\/[^/]+\/edit$/)) {
+    const fileId = pathname.split("/")[3];
+    const r = await workers.catalogue(
+      `/items/${fileId}/edit?profileId=${encodeURIComponent(profileId)}`,
+    );
+    send(res, r.status, await r.json());
+    return true;
+  }
+  if (req.method === "PUT" && pathname.match(/^\/api\/items\/[^/]+\/edit$/)) {
+    if (!requireEditor(db, ctx.session, res)) return true;
+    const fileId = pathname.split("/")[3];
+    const body = (await readJson(req)) as { document?: unknown };
+    const r = await workers.catalogue(`/items/${fileId}/edit`, {
+      method: "PUT",
+      body: JSON.stringify({ profileId, document: body.document }),
+    });
+    send(res, r.status, await r.json());
+    return true;
+  }
+  if (req.method === "POST" && pathname.match(/^\/api\/items\/[^/]+\/edit\/revert$/)) {
+    if (!requireEditor(db, ctx.session, res)) return true;
+    const fileId = pathname.split("/")[3];
+    const r = await workers.catalogue(`/items/${fileId}/edit/revert`, {
+      method: "POST",
+      body: JSON.stringify({ profileId }),
+    });
+    send(res, r.status, await r.json());
+    return true;
+  }
+  if (req.method === "POST" && pathname.match(/^\/api\/items\/[^/]+\/export$/)) {
+    if (!requireEditor(db, ctx.session, res)) return true;
+    const fileId = pathname.split("/")[3];
+    const body = (await readJson(req)) as { catalogId?: string; mode?: string };
+    const r = await workers.catalogue(`/items/${fileId}/export`, {
+      method: "POST",
+      body: JSON.stringify({ profileId, catalogId: body.catalogId, mode: body.mode }),
+    });
+    send(res, r.status, await r.json());
+    return true;
+  }
+  if (req.method === "POST" && pathname.match(/^\/api\/items\/[^/]+\/(rotate|straighten|repair)$/)) {
+    if (!requireEditor(db, ctx.session, res)) return true;
+    const fileId = pathname.split("/")[3];
+    const action = pathname.split("/")[4];
+    const body = (await readJson(req)) as Record<string, unknown>;
+    const r = await workers.catalogue(`/items/${fileId}/${action}`, {
+      method: "POST",
+      body: JSON.stringify({ profileId, ...body }),
+    });
+    send(res, r.status, await r.json());
+    return true;
+  }
+
+  if (req.method === "POST" && pathname === "/api/duplicates/scan") {
+    const body = (await readJson(req)) as { locationId?: string };
+    const mount = body.locationId
+      ? (db
+          .prepare(`SELECT catalog_id FROM profile_mount WHERE id = ? AND profile_id = ?`)
+          .get(body.locationId, profileId) as { catalog_id: string } | undefined)
+      : (db
+          .prepare(`SELECT catalog_id FROM profile_mount WHERE profile_id = ? LIMIT 1`)
+          .get(profileId) as { catalog_id: string } | undefined);
+    if (!mount) {
+      send(res, 404, apiError("not_found", "No location"));
+      return true;
+    }
+    const r = await workers.catalogue("/duplicates/scan", {
+      method: "POST",
+      body: JSON.stringify({ catalogId: mount.catalog_id }),
+    });
+    send(res, r.status, await r.json());
+    return true;
+  }
+
+  if (req.method === "POST" && pathname === "/api/organize/plan") {
+    if (!requireEditor(db, ctx.session, res)) return true;
+    const body = (await readJson(req)) as { locationId?: string; mode?: string };
+    const mount = db
+      .prepare(`SELECT catalog_id FROM profile_mount WHERE id = ? AND profile_id = ?`)
+      .get(body.locationId, profileId) as { catalog_id: string } | undefined;
+    if (!mount) {
+      send(res, 404, apiError("not_found", "Location not found"));
+      return true;
+    }
+    const r = await workers.catalogue("/organize/plan", {
+      method: "POST",
+      body: JSON.stringify({ catalogId: mount.catalog_id, mode: body.mode || "year-month" }),
+    });
+    send(res, r.status, await r.json());
+    return true;
+  }
+  if (req.method === "POST" && pathname === "/api/organize/apply") {
+    if (!requireEditor(db, ctx.session, res)) return true;
+    const body = (await readJson(req)) as { locationId?: string; plan?: unknown };
+    const mount = db
+      .prepare(`SELECT catalog_id FROM profile_mount WHERE id = ? AND profile_id = ?`)
+      .get(body.locationId, profileId) as { catalog_id: string } | undefined;
+    if (!mount) {
+      send(res, 404, apiError("not_found", "Location not found"));
+      return true;
+    }
+    const r = await workers.catalogue("/organize/apply", {
+      method: "POST",
+      body: JSON.stringify({ profileId, catalogId: mount.catalog_id, plan: body.plan }),
+    });
+    send(res, r.status, await r.json());
+    return true;
+  }
+
+  if (req.method === "POST" && pathname === "/api/export/library") {
+    if (!requireEditor(db, ctx.session, res)) return true;
+    const body = (await readJson(req)) as {
+      locationId?: string;
+      outDir?: string;
+      fileIds?: string[];
+    };
+    const mount = db
+      .prepare(`SELECT catalog_id, root_path FROM profile_mount WHERE id = ? AND profile_id = ?`)
+      .get(body.locationId, profileId) as { catalog_id: string; root_path: string } | undefined;
+    if (!mount) {
+      send(res, 404, apiError("not_found", "Location not found"));
+      return true;
+    }
+    const r = await workers.catalogue("/export/library", {
+      method: "POST",
+      body: JSON.stringify({
+        catalogId: mount.catalog_id,
+        outDir: body.outDir || path.join(mount.root_path, "MediaMaster-Export"),
+        fileIds: body.fileIds,
+      }),
     });
     send(res, r.status, await r.json());
     return true;

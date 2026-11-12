@@ -6,10 +6,14 @@ Thumbs.db
 *.log
 .env
 .env.local
+config/oauth.local.json
+config/*.local.json
+**/secrets.local.*
 data/
 .mediamaster/
 .mediamaster-devdata/
-.mediamaster-devdata34/
+.mediamaster-devdata*/
+
 .smoke-out.log
 .smoke-err.log
 coverage/
@@ -25,6 +29,8 @@ models/
 caches/
 catalogs/
 profiles/
+secrets/
+**/secrets/
 deployment.sqlite*
 
 fixtures/**/Uploads/

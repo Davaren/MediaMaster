@@ -40,15 +40,28 @@ npm run build
 npm run start -w @mediamaster/desktop
 ```
 
-## What Phase 0–4 includes
+## What Phase 0–6 includes
 
 - **Phase 0:** Supervisor, gateway, catalogue & AI child processes, health/restart, SSE, web shell, tasks bar, English messages, license check
 - **Phase 1:** Optional/required auth modes, OAuth provider config (Google / Facebook / Azure), sessions, profiles, restriction levels, Account & access settings
 - **Phase 2:** Add folder locations, shared catalog scan (discover-ready → enrich), browse grid, thumbs, basic viewer, watch, relink, detach/purge rules
 - **Phase 3:** Albums, collections, smart albums (filter documents), upload into `Uploads/` with skip/keep-both, cancel, optional album membership
 - **Phase 4:** Overlay edits (caption/notes/rating/tags/GPS clear/archive), Search Hub grammar + presets, map scatter, Recently deleted + restore, Block/Hide/Allow NSFW enforcement, viewer-role rejection, grid shortcuts, session restore
+- **Phase 5:** Non-destructive photo editor (rotate/flip/straighten/crop/adjustments), show original/edited, revert, export overwrite (`.bak`) / alongside / download; single-item rotate, straighten, repair with `.bak`
+- **Phase 6:** Exact duplicate scan, organize plan/apply by mtime folders, library export with byte-identical dedupe + offline `index.html`, audit rows for shared-file actions
 
-Smoke Phase 3–4: start supervised gateway, then `node scripts/smoke-phase34.mjs`.
+Smoke: start supervised gateway, then `node scripts/smoke-phase34.mjs` or `node scripts/smoke-phase56.mjs`.
+
+## Google OAuth secrets
+
+Do **not** commit real client secrets. Copy the sample and fill in local values:
+
+```powershell
+Copy-Item config\oauth.example.json config\oauth.local.json
+# edit client_id / client_secret / redirect_uri
+```
+
+On gateway start, `oauth.local.json` is read from `MEDIAMASTER_OAUTH_FILE`, `<dataDir>/secrets/oauth.local.json`, or `config/oauth.local.json`, then stored encrypted in the deployment `secret_store`. Patterns `config/*.local.json`, `**/secrets/`, and `secrets/` are gitignored.
 
 ## Data directory
 

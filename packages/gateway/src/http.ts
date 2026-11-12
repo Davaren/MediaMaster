@@ -846,7 +846,7 @@ export function createGatewayServer(deps: GatewayDeps): http.Server {
           .all(ctx.session.active_profile_id) as { catalog_id: string }[];
         for (const m of mounts) {
           const upstream = await workers.catalogue(
-            `/media/${fileId}?catalogId=${encodeURIComponent(m.catalog_id)}&variant=${encodeURIComponent(variant)}`,
+            `/media/${fileId}?catalogId=${encodeURIComponent(m.catalog_id)}&variant=${encodeURIComponent(variant)}&profileId=${encodeURIComponent(ctx.session.active_profile_id)}`,
             { headers: rangeHeaders(req) },
           );
           if (upstream.status === 404) continue;
@@ -889,8 +889,14 @@ export function createGatewayServer(deps: GatewayDeps): http.Server {
         pathname === "/api/tags/suggest" ||
         pathname === "/api/items" ||
         pathname === "/api/items/batch" ||
+        pathname === "/api/duplicates/scan" ||
+        pathname === "/api/organize/plan" ||
+        pathname === "/api/organize/apply" ||
+        pathname === "/api/export/library" ||
         (pathname.match(/^\/api\/items\/[^/]+$/) !== null && req.method === "PATCH") ||
-        pathname.match(/^\/api\/items\/[^/]+\/detail$/) !== null
+        pathname.match(/^\/api\/items\/[^/]+\/(detail|edit|export|rotate|straighten|repair)$/) !==
+          null ||
+        pathname.match(/^\/api\/items\/[^/]+\/edit\/revert$/) !== null
       ) {
         const ctx = await requireSession(req, res);
         if (!ctx) return;

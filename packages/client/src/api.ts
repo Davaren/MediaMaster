@@ -1,6 +1,8 @@
 import type {
   AlbumSummary,
   CollectionSummary,
+  EditDocument,
+  ExportMode,
   HealthResponse,
   ItemDetail,
   ItemSummary,
@@ -122,8 +124,56 @@ export const clientApi = {
       method: "DELETE",
       body: "{}",
     }),
-  mediaUrl: (id: string, variant: "thumb" | "preview" | "original" = "thumb") =>
+  mediaUrl: (id: string, variant: "thumb" | "preview" | "original" | "edited" = "thumb") =>
     `/api/media/${id}?variant=${variant}`,
+  getEdit: (id: string) =>
+    api<{ document: EditDocument; revision: number; hasEdits: boolean }>(`/api/items/${id}/edit`),
+  saveEdit: (id: string, document: EditDocument) =>
+    api<{ revision: number; hasEdits: boolean }>(`/api/items/${id}/edit`, {
+      method: "PUT",
+      body: JSON.stringify({ document }),
+    }),
+  revertEdit: (id: string) =>
+    api<{ ok: boolean }>(`/api/items/${id}/edit/revert`, { method: "POST", body: "{}" }),
+  exportEdit: (id: string, body: { catalogId: string; mode: ExportMode }) =>
+    api<{ path: string; mode: ExportMode }>(`/api/items/${id}/export`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  rotateItem: (id: string, body: { catalogId: string; degrees: 90 | 180 | 270 }) =>
+    api<{ ok: boolean }>(`/api/items/${id}/rotate`, { method: "POST", body: JSON.stringify(body) }),
+  straightenItem: (id: string, body: { catalogId: string; degrees: number }) =>
+    api<{ ok: boolean }>(`/api/items/${id}/straighten`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  repairItem: (id: string, body: { catalogId: string }) =>
+    api<{ ok: boolean; message?: string }>(`/api/items/${id}/repair`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  scanDuplicates: (locationId: string) =>
+    api<{
+      groups: Array<{ id: string; kind: string; fileIds: string[]; keeperId: string | null }>;
+    }>("/api/duplicates/scan", {
+      method: "POST",
+      body: JSON.stringify({ locationId }),
+    }),
+  organizePlan: (locationId: string, mode: string) =>
+    api<{ plan: { items: Array<{ fromRelative: string; toRelative: string }>; mode: string } }>(
+      "/api/organize/plan",
+      { method: "POST", body: JSON.stringify({ locationId, mode }) },
+    ),
+  organizeApply: (locationId: string, plan: unknown) =>
+    api<{ moved: number; errors: string[] }>("/api/organize/apply", {
+      method: "POST",
+      body: JSON.stringify({ locationId, plan }),
+    }),
+  exportLibrary: (locationId: string, outDir?: string, fileIds?: string[]) =>
+    api<{ outDir: string; fileCount: number; deduped: number; indexPath: string }>(
+      "/api/export/library",
+      { method: "POST", body: JSON.stringify({ locationId, outDir, fileIds }) },
+    ),
   cancelTask: (taskId: string) =>
     api<{ cancelled: boolean }>(`/api/tasks/${taskId}/cancel`, {
       method: "POST",

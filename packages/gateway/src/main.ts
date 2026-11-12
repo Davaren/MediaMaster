@@ -1,6 +1,7 @@
 import { newToken } from "@mediamaster/shared";
 import { openDeploymentDb, getSetting } from "./db/deployment.js";
 import { createGatewayServer } from "./http.js";
+import { seedGoogleOauthFromLocalFile } from "./oauthSeed.js";
 import { defaultDataDir, ensureDataLayout } from "./paths.js";
 import { SseHub } from "./sse.js";
 import { Supervisor } from "./supervisor.js";
@@ -11,6 +12,7 @@ const dataDir = process.env.MEDIAMASTER_DATA_DIR || defaultDataDir();
 ensureDataLayout(dataDir);
 
 const db = openDeploymentDb(dataDir);
+seedGoogleOauthFromLocalFile(db, dataDir);
 const bind = getSetting(db, "bind_address") || "127.0.0.1";
 const authRequired = getSetting(db, "auth_required") === "true";
 

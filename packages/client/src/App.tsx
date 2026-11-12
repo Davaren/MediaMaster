@@ -1,9 +1,11 @@
 import { NavLink, Route, Routes } from "react-router-dom";
 import { useApp } from "./state";
 import { BrowsePage } from "./pages/BrowsePage";
+import { EditorPage } from "./pages/EditorPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { SignInPage } from "./pages/SignInPage";
 import { TasksPage } from "./pages/TasksPage";
+import { ToolsPage } from "./pages/ToolsPage";
 import { clientApi } from "./api";
 
 export function App() {
@@ -31,6 +33,9 @@ export function App() {
         <p className="brand">{messages.appName}</p>
         <NavLink to="/browse" className={({ isActive }) => (isActive ? "active" : "")}>
           {messages.browse}
+        </NavLink>
+        <NavLink to="/tools/duplicates" className={({ isActive }) => (isActive ? "active" : "")}>
+          {messages.tools}
         </NavLink>
         <NavLink to="/tasks" className={({ isActive }) => (isActive ? "active" : "")}>
           {messages.tasks}
@@ -67,6 +72,9 @@ export function App() {
           <Route path="/browse/albums/:albumId" element={<BrowsePage />} />
           <Route path="/browse/archived" element={<BrowsePage />} />
           <Route path="/browse/recently-deleted" element={<BrowsePage />} />
+          <Route path="/tools/:tool" element={<ToolsPage />} />
+          <Route path="/editor/:itemId" element={<EditorPage />} />
+          <Route path="/editor" element={<EditorPage />} />
           <Route path="/settings/:section" element={<SettingsPage />} />
           <Route path="/tasks" element={<TasksPage />} />
           <Route path="/signin" element={<SignInPage />} />

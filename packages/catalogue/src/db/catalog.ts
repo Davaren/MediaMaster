@@ -1,7 +1,7 @@
 import Database from "better-sqlite3";
 import fs from "node:fs";
 import path from "node:path";
-import { migrateCatalogDb, migrateOverlayDb } from "./migrate.js";
+import { migrateCatalogDb, migrateCatalogExtras, migrateOverlayDb } from "./migrate.js";
 import { CATALOG_SCHEMA, OVERLAY_SCHEMA } from "./sql.js";
 
 export type CatalogDb = Database.Database;
@@ -13,6 +13,7 @@ export function openCatalogDb(dataDir: string, catalogId: string): CatalogDb {
   const db = new Database(path.join(dir, "catalog.sqlite"));
   db.exec(CATALOG_SCHEMA);
   migrateCatalogDb(db);
+  migrateCatalogExtras(db);
   return db;
 }
 

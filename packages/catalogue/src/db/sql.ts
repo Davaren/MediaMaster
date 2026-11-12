@@ -45,6 +45,14 @@ CREATE TABLE IF NOT EXISTS change_log (
   file_id TEXT,
   hint TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS audit_event (
+  id TEXT PRIMARY KEY,
+  time INTEGER NOT NULL,
+  profile_id TEXT NOT NULL,
+  action TEXT NOT NULL,
+  file_id TEXT,
+  detail_json TEXT
+);
 CREATE INDEX IF NOT EXISTS idx_file_kind ON file(kind);
 CREATE INDEX IF NOT EXISTS idx_file_mtime ON file(mtime);
 `;
@@ -115,6 +123,13 @@ CREATE TABLE IF NOT EXISTS recently_deleted (
   expires_at INTEGER NOT NULL,
   holding_path TEXT,
   profile_id TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS edit_project (
+  file_id TEXT PRIMARY KEY,
+  revision INTEGER NOT NULL DEFAULT 1,
+  document_json TEXT NOT NULL,
+  has_edits INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL
 );
 `;
 

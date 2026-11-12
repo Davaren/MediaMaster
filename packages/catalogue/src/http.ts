@@ -131,7 +131,7 @@ export function createCatalogueServer(
         return;
       }
 
-      if (req.method === "GET" && pathname.startsWith("/items/") && !pathname.endsWith("/detail")) {
+      if (req.method === "GET" && pathname.match(/^\/items\/[^/]+$/)) {
         const fileId = pathname.split("/")[2];
         const catalogId = url.searchParams.get("catalogId");
         const profileId = url.searchParams.get("profileId");
@@ -152,11 +152,19 @@ export function createCatalogueServer(
       if (req.method === "GET" && pathname.startsWith("/media/")) {
         const fileId = pathname.split("/")[2];
         const catalogId = url.searchParams.get("catalogId") || "";
+        const profileId = url.searchParams.get("profileId") || "";
         const variant = (url.searchParams.get("variant") || "original") as
           | "original"
           | "thumb"
-          | "preview";
-        const media = service.resolveMediaPath(catalogId, fileId, variant);
+          | "preview"
+          | "edited";
+        let media =
+          variant === "edited" && profileId
+            ? await service.resolveEditedMedia(catalogId, profileId, fileId)
+            : service.resolveMediaPath(catalogId, fileId, variant === "edited" ? "original" : variant);
+        if (!media && variant === "edited") {
+          media = service.resolveMediaPath(catalogId, fileId, "original");
+        }
         if (!media) {
           send(res, 404, apiError("not_found", "Media not found"));
           return;
@@ -480,6 +488,110 @@ export function createCatalogueServer(
       if (req.method === "POST" && pathname.match(/^\/uploads\/[^/]+\/finish$/)) {
         const uploadId = pathname.split("/")[2];
         send(res, 200, { upload: service.finishUpload(uploadId) });
+        return;
+      }
+
+      // Phase 5–6 editor & tools
+      if (req.method === "GET" && pathname.match(/^\/items\/[^/]+\/edit$/)) {
+        const fileId = pathname.split("/")[2];
+        const profileId = url.searchParams.get("profileId") || "";
+        send(res, 200, service.getEdit(profileId, fileId));
+        return;
+      }
+      if (req.method === "PUT" && pathname.match(/^\/items\/[^/]+\/edit$/)) {
+        const fileId = pathname.split("/")[2];
+        const body = (await readJson(req)) as { profileId?: string; document?: never };
+        if (!body.profileId || !body.document) {
+          send(res, 400, apiError("invalid", "profileId and document required"));
+          return;
+        }
+        send(res, 200, service.saveEdit(body.profileId, fileId, body.document));
+        return;
+      }
+      if (req.method === "POST" && pathname.match(/^\/items\/[^/]+\/edit\/revert$/)) {
+        const fileId = pathname.split("/")[2];
+        const body = (await readJson(req)) as { profileId?: string };
+        if (!body.profileId) {
+          send(res, 400, apiError("invalid", "profileId required"));
+          return;
+        }
+        service.revertEdit(body.profileId, fileId);
+        send(res, 200, { ok: true });
+        return;
+      }
+      if (req.method === "POST" && pathname.match(/^\/items\/[^/]+\/export$/)) {
+        const fileId = pathname.split("/")[2];
+        const body = (await readJson(req)) as {
+          profileId?: string;
+          catalogId?: string;
+          mode?: "overwrite" | "alongside" | "download";
+        };
+        if (!body.profileId || !body.catalogId || !body.mode) {
+          send(res, 400, apiError("invalid", "profileId, catalogId, mode required"));
+          return;
+        }
+        const result = await service.exportEdit(body.profileId, body.catalogId, fileId, body.mode);
+        send(res, 200, result);
+        return;
+      }
+      if (req.method === "POST" && pathname.match(/^\/items\/[^/]+\/rotate$/)) {
+        const fileId = pathname.split("/")[2];
+        const body = (await readJson(req)) as {
+          profileId?: string;
+          catalogId?: string;
+          degrees?: 90 | 180 | 270;
+        };
+        await service.rotateFile(body.profileId!, body.catalogId!, fileId, body.degrees || 90);
+        send(res, 200, { ok: true });
+        return;
+      }
+      if (req.method === "POST" && pathname.match(/^\/items\/[^/]+\/straighten$/)) {
+        const fileId = pathname.split("/")[2];
+        const body = (await readJson(req)) as {
+          profileId?: string;
+          catalogId?: string;
+          degrees?: number;
+        };
+        await service.straightenFile(body.profileId!, body.catalogId!, fileId, body.degrees || 0);
+        send(res, 200, { ok: true });
+        return;
+      }
+      if (req.method === "POST" && pathname.match(/^\/items\/[^/]+\/repair$/)) {
+        const fileId = pathname.split("/")[2];
+        const body = (await readJson(req)) as { profileId?: string; catalogId?: string };
+        send(res, 200, await service.repairFile(body.profileId!, body.catalogId!, fileId));
+        return;
+      }
+      if (req.method === "POST" && pathname === "/duplicates/scan") {
+        const body = (await readJson(req)) as { catalogId?: string };
+        send(res, 200, { groups: service.scanDuplicates(body.catalogId!) });
+        return;
+      }
+      if (req.method === "POST" && pathname === "/organize/plan") {
+        const body = (await readJson(req)) as { catalogId?: string; mode?: never };
+        send(res, 200, { plan: service.organizePlan(body.catalogId!, body.mode || "year-month") });
+        return;
+      }
+      if (req.method === "POST" && pathname === "/organize/apply") {
+        const body = (await readJson(req)) as {
+          profileId?: string;
+          catalogId?: string;
+          plan?: never;
+        };
+        send(res, 200, service.organizeApply(body.profileId!, body.catalogId!, body.plan!));
+        return;
+      }
+      if (req.method === "POST" && pathname === "/export/library") {
+        const body = (await readJson(req)) as {
+          catalogId?: string;
+          outDir?: string;
+          fileIds?: string[];
+        };
+        send(
+          res,
+          200,
+          service.exportLibrary(body.catalogId!, body.outDir!, body.fileIds),
+        );
         return;
       }
 
