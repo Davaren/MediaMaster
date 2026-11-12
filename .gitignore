@@ -26,3 +26,5 @@ caches/
 catalogs/
 profiles/
 deployment.sqlite*
+
+fixtures/**/Uploads/
