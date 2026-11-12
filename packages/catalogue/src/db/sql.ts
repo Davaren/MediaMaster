@@ -21,6 +21,7 @@ CREATE TABLE IF NOT EXISTS file (
   file_gps_lat REAL,
   file_gps_lon REAL,
   gps_cleared_in_file INTEGER NOT NULL DEFAULT 0,
+  camera TEXT,
   is_raw INTEGER NOT NULL DEFAULT 0,
   missing INTEGER NOT NULL DEFAULT 0,
   has_thumb INTEGER NOT NULL DEFAULT 0,
@@ -32,6 +33,12 @@ CREATE TABLE IF NOT EXISTS file_hash (
   phash TEXT,
   size INTEGER,
   mtime INTEGER
+);
+CREATE TABLE IF NOT EXISTS nsfw_cache (
+  file_id TEXT PRIMARY KEY REFERENCES file(id),
+  flagged INTEGER NOT NULL DEFAULT 0,
+  score REAL,
+  method TEXT
 );
 CREATE TABLE IF NOT EXISTS change_log (
   revision INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -63,6 +70,51 @@ CREATE TABLE IF NOT EXISTS overlay_tag (
 );
 CREATE TABLE IF NOT EXISTS nsfw_dismissal (
   file_id TEXT PRIMARY KEY
+);
+CREATE TABLE IF NOT EXISTS album (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  cover_file_id TEXT,
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS album_item (
+  album_id TEXT NOT NULL,
+  file_id TEXT NOT NULL,
+  catalog_id TEXT NOT NULL,
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (album_id, file_id)
+);
+CREATE TABLE IF NOT EXISTS collection (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS collection_album (
+  collection_id TEXT NOT NULL,
+  album_id TEXT NOT NULL,
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (collection_id, album_id)
+);
+CREATE TABLE IF NOT EXISTS smart_album (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  filter_json TEXT NOT NULL,
+  cover_file_id TEXT,
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS recently_deleted (
+  id TEXT PRIMARY KEY,
+  file_id TEXT NOT NULL,
+  catalog_id TEXT NOT NULL,
+  original_relative_path TEXT NOT NULL,
+  name TEXT NOT NULL,
+  trashed_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  holding_path TEXT,
+  profile_id TEXT NOT NULL
 );
 `;
 

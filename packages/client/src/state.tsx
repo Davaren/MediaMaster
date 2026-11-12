@@ -46,6 +46,17 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const refreshSession = useCallback(async () => {
     const s = await clientApi.session();
     setSession(s);
+    try {
+      const restore = await clientApi.getRestore();
+      if (restore.browseTarget && restore.browseTarget !== location.pathname) {
+        // Assumption Q37: restore browse target after session load
+        if (restore.browseTarget.startsWith("/browse") || restore.browseTarget === "/") {
+          history.replaceState(null, "", restore.browseTarget);
+        }
+      }
+    } catch {
+      /* optional */
+    }
   }, []);
 
   const refreshLocations = useCallback(async () => {

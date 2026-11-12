@@ -3,15 +3,42 @@ import path from "node:path";
 import {
   DEFAULT_IGNORE_NAMES,
   newId,
+  type AlbumSummary,
+  type CollectionSummary,
+  type ItemDetail,
   type ItemSummary,
   type QueryFilter,
   type QueryResult,
+  type RecentlyDeletedItem,
   type RestrictionLevel,
+  type SmartAlbumSummary,
   type TaskProgress,
+  type UploadBatch,
+  type UploadFileProgress,
 } from "@mediamaster/shared";
+import {
+  addAlbumItems,
+  createAlbum,
+  createCollection,
+  createSmartAlbum,
+  deleteAlbum,
+  deleteCollection,
+  deleteSmartAlbum,
+  getSmartAlbumFilter,
+  listAlbums,
+  listCollections,
+  listSmartAlbums,
+  removeAlbumItems,
+  renameAlbum,
+  reorderAlbums,
+  setAlbumCover,
+  setCollectionAlbums,
+  updateSmartAlbum,
+} from "./albums.js";
 import { openCatalogDb, openOverlayDb, cacheDir, type CatalogDb } from "./db/catalog.js";
 import { enrichPending } from "./enrich.js";
-import { getItem, queryCatalog } from "./query.js";
+import { batchOverlay, listTagSuggestions, patchOverlay, type OverlayPatch } from "./overlays.js";
+import { getItem, getItemDetail, queryCatalog } from "./query.js";
 import {
   findOrCreateCatalog,
   getCatalog,
@@ -23,11 +50,20 @@ import {
   type RegistryDb,
 } from "./registry.js";
 import { discoverFolder } from "./scan.js";
+import {
+  listRecentlyDeleted,
+  permanentDelete,
+  restoreDeleted,
+  sweepExpired,
+  trashFiles,
+} from "./trash.js";
+import { ingestUploadFile } from "./upload.js";
 import { stopAllWatches, stopWatch, watchMount } from "./watch.js";
 
 export type ProgressListener = (event: {
-  type: "task.progress" | "task.finished" | "catalog.changed";
+  type: "task.progress" | "task.finished" | "catalog.changed" | "upload.progress";
   task?: TaskProgress;
+  upload?: UploadBatch;
   profileId?: string;
   revision?: number;
   hints?: string[];
@@ -49,11 +85,15 @@ export class CatalogService {
   private paused = false;
   private active: ActiveScan | null = null;
   private priorityIds: string[] = [];
+  private uploads = new Map<string, UploadBatch & { cancel: boolean }>();
   onEvent: ProgressListener = () => undefined;
 
   constructor(dataDir: string) {
     this.dataDir = dataDir;
     this.registry = openRegistry(dataDir);
+    // Assumption Q23: expire Recently deleted at start
+    this.sweepAll();
+    setInterval(() => this.sweepAll(), 60 * 60 * 1000).unref?.();
   }
 
   setPaused(paused: boolean): void {
@@ -227,43 +267,390 @@ export class CatalogService {
     filter: QueryFilter,
     restriction: RestrictionLevel,
   ): QueryResult {
-    if (filter.locationId) {
-      // locationId is mount id on gateway; here catalogIds already filtered
-    }
     const overlay = this.getOverlayDb(profileId);
+    let effective = { ...filter };
+    if (filter.smartAlbumId) {
+      const smart = getSmartAlbumFilter(overlay, filter.smartAlbumId);
+      if (smart) effective = { ...smart, ...filter, smartAlbumId: undefined };
+    }
+
+    if (effective.recentlyDeleted) {
+      const deleted = listRecentlyDeleted(overlay, profileId);
+      return {
+        items: deleted.map((d) => ({
+          id: d.fileId,
+          catalogId: d.catalogId,
+          relativePath: d.originalRelativePath,
+          name: d.name,
+          kind: "photo" as const,
+          size: 0,
+          mtime: d.trashedAt,
+          width: null,
+          height: null,
+          duration: null,
+          captureTime: null,
+          rating: null,
+          caption: null,
+          notes: null,
+          tags: [],
+          archived: false,
+          gpsLat: null,
+          gpsLon: null,
+          missing: true,
+          raw: false,
+          hasThumb: false,
+          nsfw: false,
+        })),
+        total: deleted.length,
+        revision: 0,
+      };
+    }
+
     const merged: ItemSummary[] = [];
     let revision = 0;
-    let total = 0;
+    const mapPoints: Array<{ id: string; lat: number; lon: number }> = [];
     for (const catalogId of catalogIds) {
       const db = this.getCatalogDb(catalogId);
       const part = queryCatalog(db, overlay, catalogId, {
-        ...filter,
-        limit: (filter.limit ?? 100) + (filter.offset ?? 0),
+        ...effective,
+        limit: 100000,
         offset: 0,
       }, restriction);
       merged.push(...part.items);
-      total += part.total;
       revision = Math.max(revision, part.revision);
+      if (part.mapPoints) mapPoints.push(...part.mapPoints);
     }
 
-    const sort = filter.sort ?? "newest";
+    const sort = effective.sort ?? "newest";
     merged.sort((a, b) => {
       if (sort === "name") return a.name.localeCompare(b.name);
       if (sort === "oldest") return a.mtime - b.mtime;
       if (sort === "rating-desc") return (b.rating ?? 0) - (a.rating ?? 0);
       return b.mtime - a.mtime;
     });
-    const offset = filter.offset ?? 0;
-    const limit = filter.limit ?? 100;
+    const offset = effective.offset ?? 0;
+    let limit = effective.limit ?? 100;
+    if (effective.mostRecentN) {
+      limit = effective.mostRecentN;
+    }
+    const page = merged.slice(offset, offset + limit);
     return {
-      items: merged.slice(offset, offset + limit),
-      total,
+      items: page,
+      total: merged.length,
       revision,
+      mapPoints: mapPoints.length > 5000 ? mapPoints.slice(0, 5000) : mapPoints,
     };
   }
 
-  getFile(catalogId: string, profileId: string, fileId: string): ItemSummary | null {
-    return getItem(this.getCatalogDb(catalogId), this.getOverlayDb(profileId), catalogId, fileId);
+  getFile(
+    catalogId: string,
+    profileId: string,
+    fileId: string,
+    restriction: RestrictionLevel = "block_nsfw",
+  ): ItemSummary | null {
+    return getItem(
+      this.getCatalogDb(catalogId),
+      this.getOverlayDb(profileId),
+      catalogId,
+      fileId,
+      restriction,
+    );
+  }
+
+  getFileDetail(
+    catalogId: string,
+    profileId: string,
+    fileId: string,
+    restriction: RestrictionLevel = "block_nsfw",
+  ): ItemDetail | null {
+    return getItemDetail(
+      this.getCatalogDb(catalogId),
+      this.getOverlayDb(profileId),
+      catalogId,
+      fileId,
+      restriction,
+    );
+  }
+
+  // —— Albums ——
+  albums(profileId: string): AlbumSummary[] {
+    return listAlbums(this.getOverlayDb(profileId));
+  }
+  createAlbum(profileId: string, name: string): AlbumSummary {
+    return createAlbum(this.getOverlayDb(profileId), name);
+  }
+  renameAlbum(profileId: string, id: string, name: string): void {
+    renameAlbum(this.getOverlayDb(profileId), id, name);
+  }
+  deleteAlbum(profileId: string, id: string): void {
+    deleteAlbum(this.getOverlayDb(profileId), id);
+  }
+  setAlbumCover(profileId: string, id: string, coverFileId: string | null): void {
+    setAlbumCover(this.getOverlayDb(profileId), id, coverFileId);
+  }
+  reorderAlbums(profileId: string, orderedIds: string[]): void {
+    reorderAlbums(this.getOverlayDb(profileId), orderedIds);
+  }
+  addAlbumItems(
+    profileId: string,
+    albumId: string,
+    items: Array<{ fileId: string; catalogId: string }>,
+  ): void {
+    addAlbumItems(this.getOverlayDb(profileId), albumId, items);
+  }
+  removeAlbumItems(profileId: string, albumId: string, fileIds: string[]): void {
+    removeAlbumItems(this.getOverlayDb(profileId), albumId, fileIds);
+  }
+  collections(profileId: string): CollectionSummary[] {
+    return listCollections(this.getOverlayDb(profileId));
+  }
+  createCollection(profileId: string, name: string): CollectionSummary {
+    return createCollection(this.getOverlayDb(profileId), name);
+  }
+  deleteCollection(profileId: string, id: string): void {
+    deleteCollection(this.getOverlayDb(profileId), id);
+  }
+  setCollectionAlbums(profileId: string, id: string, albumIds: string[]): void {
+    setCollectionAlbums(this.getOverlayDb(profileId), id, albumIds);
+  }
+  smartAlbums(profileId: string): SmartAlbumSummary[] {
+    return listSmartAlbums(this.getOverlayDb(profileId));
+  }
+  createSmartAlbum(profileId: string, name: string, filter: QueryFilter): SmartAlbumSummary {
+    return createSmartAlbum(this.getOverlayDb(profileId), name, filter);
+  }
+  updateSmartAlbum(
+    profileId: string,
+    id: string,
+    patch: { name?: string; filter?: QueryFilter },
+  ): void {
+    updateSmartAlbum(this.getOverlayDb(profileId), id, patch);
+  }
+  deleteSmartAlbum(profileId: string, id: string): void {
+    deleteSmartAlbum(this.getOverlayDb(profileId), id);
+  }
+
+  // —— Overlays ——
+  patchItem(profileId: string, fileId: string, patch: OverlayPatch): void {
+    patchOverlay(this.getOverlayDb(profileId), fileId, patch);
+  }
+  batchPatch(profileId: string, fileIds: string[], patch: OverlayPatch): void {
+    batchOverlay(this.getOverlayDb(profileId), fileIds, patch);
+  }
+  tagSuggestions(profileId: string, prefix = ""): string[] {
+    return listTagSuggestions(this.getOverlayDb(profileId), prefix);
+  }
+  setNsfwFlag(catalogId: string, fileId: string, flagged: boolean): void {
+    this.getCatalogDb(catalogId)
+      .prepare(
+        `INSERT INTO nsfw_cache(file_id, flagged, score, method) VALUES (?, ?, ?, 'manual')
+         ON CONFLICT(file_id) DO UPDATE SET flagged = excluded.flagged, method = 'manual'`,
+      )
+      .run(fileId, flagged ? 1 : 0, flagged ? 1 : 0);
+  }
+
+  // —— Trash ——
+  trash(
+    profileId: string,
+    items: Array<{ catalogId: string; fileId: string }>,
+  ): RecentlyDeletedItem[] {
+    const overlay = this.getOverlayDb(profileId);
+    const out: RecentlyDeletedItem[] = [];
+    const byCatalog = new Map<string, string[]>();
+    for (const it of items) {
+      const list = byCatalog.get(it.catalogId) ?? [];
+      list.push(it.fileId);
+      byCatalog.set(it.catalogId, list);
+    }
+    for (const [catalogId, fileIds] of byCatalog) {
+      const info = this.catalogInfo(catalogId);
+      if (!info) continue;
+      out.push(
+        ...trashFiles({
+          catalogDb: this.getCatalogDb(catalogId),
+          overlayDb: overlay,
+          dataDir: this.dataDir,
+          catalogId,
+          rootPath: info.rootPath,
+          profileId,
+          fileIds,
+          mode: "holding",
+        }),
+      );
+    }
+    this.onEvent({
+      type: "catalog.changed",
+      profileId,
+      revision: 0,
+      hints: ["remove"],
+      reset: items.length > 500,
+    });
+    return out;
+  }
+
+  listDeleted(profileId: string): RecentlyDeletedItem[] {
+    return listRecentlyDeleted(this.getOverlayDb(profileId), profileId);
+  }
+
+  restore(profileId: string, deletedId: string): { ok: boolean; message?: string } {
+    const overlay = this.getOverlayDb(profileId);
+    const row = overlay
+      .prepare(`SELECT catalog_id FROM recently_deleted WHERE id = ?`)
+      .get(deletedId) as { catalog_id: string } | undefined;
+    if (!row) return { ok: false, message: "Not found" };
+    const info = this.catalogInfo(row.catalog_id);
+    if (!info) return { ok: false, message: "Catalog missing" };
+    const result = restoreDeleted({
+      catalogDb: this.getCatalogDb(row.catalog_id),
+      overlayDb: overlay,
+      rootPath: info.rootPath,
+      deletedId,
+    });
+    if (result.ok) {
+      this.onEvent({
+        type: "catalog.changed",
+        profileId,
+        revision: 0,
+        hints: ["add"],
+      });
+    }
+    return result;
+  }
+
+  permanentDelete(profileId: string, deletedId: string): void {
+    const overlay = this.getOverlayDb(profileId);
+    const row = overlay
+      .prepare(`SELECT catalog_id FROM recently_deleted WHERE id = ?`)
+      .get(deletedId) as { catalog_id: string } | undefined;
+    if (!row) return;
+    permanentDelete({
+      catalogDb: this.getCatalogDb(row.catalog_id),
+      overlayDb: overlay,
+      deletedId,
+    });
+  }
+
+  // —— Upload ——
+  startUpload(batch: Omit<UploadBatch, "files" | "state"> & { files: UploadFileProgress[] }): UploadBatch {
+    const full: UploadBatch & { cancel: boolean } = {
+      ...batch,
+      state: "running",
+      cancel: false,
+    };
+    this.uploads.set(full.id, full);
+    this.onEvent({ type: "upload.progress", upload: { ...full } });
+    return full;
+  }
+
+  async uploadFileBytes(opts: {
+    uploadId: string;
+    index: number;
+    relativePath: string;
+    bytes: Buffer;
+  }): Promise<UploadFileProgress> {
+    const batch = this.uploads.get(opts.uploadId);
+    if (!batch) {
+      const err = new Error("Upload not found");
+      (err as Error & { code: string }).code = "not_found";
+      throw err;
+    }
+    if (batch.cancel || batch.state === "cancelled") {
+      const file: UploadFileProgress = {
+        name: opts.relativePath,
+        relativePath: opts.relativePath,
+        state: "cancelled",
+      };
+      return file;
+    }
+    const info = this.catalogInfo(batch.catalogId);
+    if (!info || info.offline) {
+      const file: UploadFileProgress = {
+        name: path.basename(opts.relativePath),
+        relativePath: opts.relativePath,
+        state: "failure",
+        message: "Location offline",
+      };
+      batch.files[opts.index] = file;
+      this.onEvent({ type: "upload.progress", upload: { ...batch } });
+      return file;
+    }
+
+    batch.files[opts.index] = {
+      name: path.basename(opts.relativePath),
+      relativePath: opts.relativePath,
+      state: "uploading",
+    };
+    this.onEvent({ type: "upload.progress", upload: { ...batch } });
+
+    if (batch.cancel) {
+      batch.files[opts.index] = {
+        name: path.basename(opts.relativePath),
+        relativePath: opts.relativePath,
+        state: "cancelled",
+      };
+      this.onEvent({ type: "upload.progress", upload: { ...batch } });
+      return batch.files[opts.index];
+    }
+
+    const result = await ingestUploadFile({
+      catalogDb: this.getCatalogDb(batch.catalogId),
+      catalogId: batch.catalogId,
+      rootPath: info.rootPath,
+      dataDir: this.dataDir,
+      relativeUnderUploads: opts.relativePath,
+      bytes: opts.bytes,
+      duplicatePolicy: batch.duplicatePolicy,
+    });
+
+    const file: UploadFileProgress = {
+      name: path.basename(opts.relativePath),
+      relativePath: result.relativePath ?? opts.relativePath,
+      state: result.state,
+      fileId: result.fileId,
+      message: result.message,
+    };
+    batch.files[opts.index] = file;
+
+    if (result.state === "success" && result.fileId && batch.albumId) {
+      addAlbumItems(this.getOverlayDb(batch.profileId), batch.albumId, [
+        { fileId: result.fileId, catalogId: batch.catalogId },
+      ]);
+    }
+
+    this.onEvent({ type: "upload.progress", upload: { ...batch } });
+    this.onEvent({
+      type: "catalog.changed",
+      profileId: batch.profileId,
+      revision: 0,
+      hints: ["add"],
+    });
+    return file;
+  }
+
+  cancelUpload(uploadId: string): boolean {
+    const batch = this.uploads.get(uploadId);
+    if (!batch) return false;
+    batch.cancel = true;
+    batch.state = "cancelled";
+    for (const f of batch.files) {
+      if (f.state === "pending" || f.state === "uploading") f.state = "cancelled";
+    }
+    this.onEvent({ type: "upload.progress", upload: { ...batch } });
+    return true;
+  }
+
+  finishUpload(uploadId: string): UploadBatch | null {
+    const batch = this.uploads.get(uploadId);
+    if (!batch) return null;
+    if (batch.state !== "cancelled") batch.state = "done";
+    this.onEvent({ type: "upload.progress", upload: { ...batch } });
+    return batch;
+  }
+
+  private sweepAll(): void {
+    for (const [, overlay] of this.overlays) {
+      sweepExpired(overlay, this.catalogs);
+    }
   }
 
   resolveMediaPath(
@@ -346,6 +733,7 @@ export class CatalogService {
     if (!db) {
       db = openOverlayDb(this.dataDir, profileId);
       this.overlays.set(profileId, db);
+      sweepExpired(db, this.catalogs);
     }
     return db;
   }

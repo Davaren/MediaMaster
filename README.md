@@ -40,11 +40,15 @@ npm run build
 npm run start -w @mediamaster/desktop
 ```
 
-## What Phase 0–2 includes
+## What Phase 0–4 includes
 
 - **Phase 0:** Supervisor, gateway, catalogue & AI child processes, health/restart, SSE, web shell, tasks bar, English messages, license check
 - **Phase 1:** Optional/required auth modes, OAuth provider config (Google / Facebook / Azure), sessions, profiles, restriction levels, Account & access settings
 - **Phase 2:** Add folder locations, shared catalog scan (discover-ready → enrich), browse grid, thumbs, basic viewer, watch, relink, detach/purge rules
+- **Phase 3:** Albums, collections, smart albums (filter documents), upload into `Uploads/` with skip/keep-both, cancel, optional album membership
+- **Phase 4:** Overlay edits (caption/notes/rating/tags/GPS clear/archive), Search Hub grammar + presets, map scatter, Recently deleted + restore, Block/Hide/Allow NSFW enforcement, viewer-role rejection, grid shortcuts, session restore
+
+Smoke Phase 3–4: start supervised gateway, then `node scripts/smoke-phase34.mjs`.
 
 ## Data directory
 

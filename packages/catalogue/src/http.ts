@@ -131,15 +131,16 @@ export function createCatalogueServer(
         return;
       }
 
-      if (req.method === "GET" && pathname.startsWith("/items/")) {
+      if (req.method === "GET" && pathname.startsWith("/items/") && !pathname.endsWith("/detail")) {
         const fileId = pathname.split("/")[2];
         const catalogId = url.searchParams.get("catalogId");
         const profileId = url.searchParams.get("profileId");
+        const restriction = (url.searchParams.get("restriction") || "block_nsfw") as never;
         if (!catalogId || !profileId) {
           send(res, 400, apiError("invalid", "catalogId and profileId required"));
           return;
         }
-        const item = service.getFile(catalogId, profileId, fileId);
+        const item = service.getFile(catalogId, profileId, fileId, restriction);
         if (!item) {
           send(res, 404, apiError("not_found", "Item not found"));
           return;
@@ -239,6 +240,261 @@ export function createCatalogueServer(
         const body = (await readJson(req)) as { ids?: string[] };
         service.setPriority(body.ids ?? []);
         send(res, 200, { ok: true });
+        return;
+      }
+
+      // Albums / collections / smart albums
+      if (pathname.startsWith("/albums") || pathname.startsWith("/collections") || pathname.startsWith("/smart-albums")) {
+        const body = req.method === "GET" ? {} : ((await readJson(req)) as Record<string, unknown>);
+        const profileId = String(
+          (body.profileId as string) || url.searchParams.get("profileId") || "",
+        );
+        if (!profileId) {
+          send(res, 400, apiError("invalid", "profileId required"));
+          return;
+        }
+        if (req.method === "GET" && pathname === "/albums") {
+          send(res, 200, { albums: service.albums(profileId) });
+          return;
+        }
+        if (req.method === "POST" && pathname === "/albums") {
+          send(res, 200, { album: service.createAlbum(profileId, String(body.name || "Album")) });
+          return;
+        }
+        if (req.method === "PATCH" && pathname.startsWith("/albums/")) {
+          const id = pathname.split("/")[2];
+          if (body.name) service.renameAlbum(profileId, id, String(body.name));
+          if ("coverFileId" in body) service.setAlbumCover(profileId, id, (body.coverFileId as string) || null);
+          if (Array.isArray(body.orderedIds)) service.reorderAlbums(profileId, body.orderedIds as string[]);
+          if (Array.isArray(body.add)) {
+            service.addAlbumItems(profileId, id, body.add as Array<{ fileId: string; catalogId: string }>);
+          }
+          if (Array.isArray(body.removeFileIds)) {
+            service.removeAlbumItems(profileId, id, body.removeFileIds as string[]);
+          }
+          send(res, 200, { ok: true });
+          return;
+        }
+        if (req.method === "DELETE" && pathname.startsWith("/albums/")) {
+          service.deleteAlbum(profileId, pathname.split("/")[2]);
+          send(res, 200, { ok: true });
+          return;
+        }
+        if (req.method === "GET" && pathname === "/collections") {
+          send(res, 200, { collections: service.collections(profileId) });
+          return;
+        }
+        if (req.method === "POST" && pathname === "/collections") {
+          send(res, 200, {
+            collection: service.createCollection(profileId, String(body.name || "Collection")),
+          });
+          return;
+        }
+        if (req.method === "PATCH" && pathname.startsWith("/collections/")) {
+          const id = pathname.split("/")[2];
+          if (Array.isArray(body.albumIds)) service.setCollectionAlbums(profileId, id, body.albumIds as string[]);
+          send(res, 200, { ok: true });
+          return;
+        }
+        if (req.method === "DELETE" && pathname.startsWith("/collections/")) {
+          service.deleteCollection(profileId, pathname.split("/")[2]);
+          send(res, 200, { ok: true });
+          return;
+        }
+        if (req.method === "GET" && pathname === "/smart-albums") {
+          send(res, 200, { smartAlbums: service.smartAlbums(profileId) });
+          return;
+        }
+        if (req.method === "POST" && pathname === "/smart-albums") {
+          send(res, 200, {
+            smartAlbum: service.createSmartAlbum(
+              profileId,
+              String(body.name || "Smart album"),
+              (body.filter as never) || {},
+            ),
+          });
+          return;
+        }
+        if (req.method === "PATCH" && pathname.startsWith("/smart-albums/")) {
+          service.updateSmartAlbum(profileId, pathname.split("/")[2], {
+            name: body.name as string | undefined,
+            filter: body.filter as never,
+          });
+          send(res, 200, { ok: true });
+          return;
+        }
+        if (req.method === "DELETE" && pathname.startsWith("/smart-albums/")) {
+          service.deleteSmartAlbum(profileId, pathname.split("/")[2]);
+          send(res, 200, { ok: true });
+          return;
+        }
+      }
+
+      // Overlays
+      if (req.method === "PATCH" && pathname.startsWith("/items/")) {
+        const fileId = pathname.split("/")[2];
+        const body = (await readJson(req)) as { profileId?: string; patch?: Record<string, unknown> };
+        if (!body.profileId) {
+          send(res, 400, apiError("invalid", "profileId required"));
+          return;
+        }
+        service.patchItem(body.profileId, fileId, body.patch || {});
+        send(res, 200, { ok: true });
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/items/batch") {
+        const body = (await readJson(req)) as {
+          profileId?: string;
+          fileIds?: string[];
+          patch?: Record<string, unknown>;
+        };
+        if (!body.profileId || !body.fileIds) {
+          send(res, 400, apiError("invalid", "profileId and fileIds required"));
+          return;
+        }
+        service.batchPatch(body.profileId, body.fileIds, body.patch || {});
+        send(res, 200, { ok: true });
+        return;
+      }
+
+      if (req.method === "GET" && pathname === "/tags/suggest") {
+        const profileId = url.searchParams.get("profileId") || "";
+        const prefix = url.searchParams.get("prefix") || "";
+        send(res, 200, { tags: service.tagSuggestions(profileId, prefix) });
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/nsfw/flag") {
+        const body = (await readJson(req)) as {
+          catalogId?: string;
+          fileId?: string;
+          flagged?: boolean;
+        };
+        if (!body.catalogId || !body.fileId) {
+          send(res, 400, apiError("invalid", "catalogId and fileId required"));
+          return;
+        }
+        service.setNsfwFlag(body.catalogId, body.fileId, !!body.flagged);
+        send(res, 200, { ok: true });
+        return;
+      }
+
+      // Trash
+      if (req.method === "POST" && pathname === "/trash") {
+        const body = (await readJson(req)) as {
+          profileId?: string;
+          items?: Array<{ catalogId: string; fileId: string }>;
+        };
+        if (!body.profileId || !body.items) {
+          send(res, 400, apiError("invalid", "profileId and items required"));
+          return;
+        }
+        send(res, 200, { deleted: service.trash(body.profileId, body.items) });
+        return;
+      }
+      if (req.method === "GET" && pathname === "/recently-deleted") {
+        const profileId = url.searchParams.get("profileId") || "";
+        send(res, 200, { items: service.listDeleted(profileId) });
+        return;
+      }
+      if (req.method === "POST" && pathname.startsWith("/recently-deleted/") && pathname.endsWith("/restore")) {
+        const id = pathname.split("/")[2];
+        const body = (await readJson(req)) as { profileId?: string };
+        if (!body.profileId) {
+          send(res, 400, apiError("invalid", "profileId required"));
+          return;
+        }
+        const result = service.restore(body.profileId, id);
+        send(res, result.ok ? 200 : 400, result);
+        return;
+      }
+      if (req.method === "DELETE" && pathname.startsWith("/recently-deleted/")) {
+        const id = pathname.split("/")[2];
+        const body = (await readJson(req)) as { profileId?: string };
+        if (!body.profileId) {
+          send(res, 400, apiError("invalid", "profileId required"));
+          return;
+        }
+        service.permanentDelete(body.profileId, id);
+        send(res, 200, { ok: true });
+        return;
+      }
+
+      // Upload
+      if (req.method === "POST" && pathname === "/uploads/start") {
+        const body = (await readJson(req)) as {
+          id?: string;
+          profileId?: string;
+          locationId?: string;
+          catalogId?: string;
+          albumId?: string | null;
+          duplicatePolicy?: "skip" | "keep-both";
+          files?: Array<{ name: string; relativePath: string }>;
+        };
+        if (!body.id || !body.profileId || !body.catalogId || !body.files) {
+          send(res, 400, apiError("invalid", "upload fields required"));
+          return;
+        }
+        const batch = service.startUpload({
+          id: body.id,
+          profileId: body.profileId,
+          locationId: body.locationId || "",
+          catalogId: body.catalogId,
+          albumId: body.albumId ?? null,
+          duplicatePolicy: body.duplicatePolicy || "skip",
+          files: body.files.map((f) => ({
+            name: f.name,
+            relativePath: f.relativePath,
+            state: "pending" as const,
+          })),
+        });
+        send(res, 200, { upload: batch });
+        return;
+      }
+      if (req.method === "POST" && pathname.match(/^\/uploads\/[^/]+\/files$/)) {
+        const uploadId = pathname.split("/")[2];
+        const body = (await readJson(req)) as {
+          index?: number;
+          relativePath?: string;
+          contentBase64?: string;
+        };
+        if (body.index == null || !body.relativePath || !body.contentBase64) {
+          send(res, 400, apiError("invalid", "index, relativePath, contentBase64 required"));
+          return;
+        }
+        const file = await service.uploadFileBytes({
+          uploadId,
+          index: body.index,
+          relativePath: body.relativePath,
+          bytes: Buffer.from(body.contentBase64, "base64"),
+        });
+        send(res, 200, { file });
+        return;
+      }
+      if (req.method === "POST" && pathname.match(/^\/uploads\/[^/]+\/cancel$/)) {
+        const uploadId = pathname.split("/")[2];
+        send(res, 200, { cancelled: service.cancelUpload(uploadId) });
+        return;
+      }
+      if (req.method === "POST" && pathname.match(/^\/uploads\/[^/]+\/finish$/)) {
+        const uploadId = pathname.split("/")[2];
+        send(res, 200, { upload: service.finishUpload(uploadId) });
+        return;
+      }
+
+      // Detail with restriction
+      if (req.method === "GET" && pathname.startsWith("/items/") && pathname.endsWith("/detail")) {
+        const fileId = pathname.split("/")[2];
+        const catalogId = url.searchParams.get("catalogId") || "";
+        const profileId = url.searchParams.get("profileId") || "";
+        const restriction = (url.searchParams.get("restriction") || "block_nsfw") as never;
+        const item = service.getFileDetail(catalogId, profileId, fileId, restriction);
+        if (!item) {
+          send(res, 404, apiError("not_found", "Item not found"));
+          return;
+        }
+        send(res, 200, item);
         return;
       }
 

@@ -64,6 +64,9 @@ export function App() {
           <Route path="/" element={<BrowsePage />} />
           <Route path="/browse" element={<BrowsePage />} />
           <Route path="/browse/locations/:locationId" element={<BrowsePage />} />
+          <Route path="/browse/albums/:albumId" element={<BrowsePage />} />
+          <Route path="/browse/archived" element={<BrowsePage />} />
+          <Route path="/browse/recently-deleted" element={<BrowsePage />} />
           <Route path="/settings/:section" element={<SettingsPage />} />
           <Route path="/tasks" element={<TasksPage />} />
           <Route path="/signin" element={<SignInPage />} />

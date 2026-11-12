@@ -42,6 +42,7 @@ import {
 import type { SseHub } from "./sse.js";
 import type { Supervisor } from "./supervisor.js";
 import type { WorkerClient } from "./workers.js";
+import { handleLibraryRoutes } from "./libraryRoutes.js";
 import { storeSecret, deleteSecret, readSecret } from "./secrets.js";
 
 function readJson(req: http.IncomingMessage): Promise<unknown> {
@@ -172,6 +173,8 @@ export function createGatewayServer(deps: GatewayDeps): http.Server {
         };
         if (event.type === "task.progress" || event.type === "task.finished") {
           sse.broadcastTask(event as Extract<SseEvent, { type: "task.progress" | "task.finished" }>);
+        } else if (event.type === "upload.progress") {
+          sse.broadcast(event as SseEvent);
         } else {
           sse.broadcast(event as SseEvent);
         }
@@ -812,16 +815,17 @@ export function createGatewayServer(deps: GatewayDeps): http.Server {
         return;
       }
 
-      if (req.method === "GET" && pathname.startsWith("/api/items/")) {
+      if (req.method === "GET" && pathname.match(/^\/api\/items\/[^/]+$/) ) {
         const ctx = await requireSession(req, res);
         if (!ctx) return;
         const fileId = pathname.split("/")[3];
+        const session = toSessionResponse(db, ctx.session);
         const mounts = db
           .prepare(`SELECT catalog_id FROM profile_mount WHERE profile_id = ?`)
           .all(ctx.session.active_profile_id) as { catalog_id: string }[];
         for (const m of mounts) {
           const r = await workers.catalogue(
-            `/items/${fileId}?catalogId=${encodeURIComponent(m.catalog_id)}&profileId=${encodeURIComponent(ctx.session.active_profile_id)}`,
+            `/items/${fileId}?catalogId=${encodeURIComponent(m.catalog_id)}&profileId=${encodeURIComponent(ctx.session.active_profile_id)}&restriction=${encodeURIComponent(session.restriction)}`,
           );
           if (r.ok) {
             send(res, 200, await r.json());
@@ -871,6 +875,36 @@ export function createGatewayServer(deps: GatewayDeps): http.Server {
         });
         send(res, 200, { ok: true });
         return;
+      }
+
+      // —— Phase 3–4 library routes ——
+      if (
+        pathname.startsWith("/api/albums") ||
+        pathname.startsWith("/api/collections") ||
+        pathname.startsWith("/api/smart-albums") ||
+        pathname.startsWith("/api/uploads") ||
+        pathname.startsWith("/api/recently-deleted") ||
+        pathname.startsWith("/api/search/") ||
+        pathname === "/api/session/restore" ||
+        pathname === "/api/tags/suggest" ||
+        pathname === "/api/items" ||
+        pathname === "/api/items/batch" ||
+        (pathname.match(/^\/api\/items\/[^/]+$/) !== null && req.method === "PATCH") ||
+        pathname.match(/^\/api\/items\/[^/]+\/detail$/) !== null
+      ) {
+        const ctx = await requireSession(req, res);
+        if (!ctx) return;
+        const handled = await handleLibraryRoutes({
+          req,
+          res,
+          pathname,
+          url,
+          db,
+          workers,
+          sse,
+          ctx,
+        });
+        if (handled) return;
       }
 
       // —— Tasks ——

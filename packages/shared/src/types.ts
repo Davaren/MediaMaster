@@ -76,9 +76,26 @@ export type ItemSummary = {
   duration: number | null;
   captureTime: number | null;
   rating: number | null;
+  caption: string | null;
+  notes: string | null;
+  tags: string[];
+  archived: boolean;
+  gpsLat: number | null;
+  gpsLon: number | null;
   missing: boolean;
   raw: boolean;
   hasThumb: boolean;
+  nsfw: boolean;
+};
+
+export type ItemDetail = ItemSummary & {
+  dateOverride: number | null;
+  gpsCleared: boolean;
+  fileGpsLat: number | null;
+  fileGpsLon: number | null;
+  sha256: string | null;
+  camera: string | null;
+  technical: Record<string, string | number | null>;
 };
 
 export type QueryFilter = {
@@ -86,9 +103,26 @@ export type QueryFilter = {
   sort?: "newest" | "oldest" | "name" | "rating-desc";
   group?: "none" | "year" | "month" | "day" | "type";
   locationId?: string;
+  albumId?: string;
+  smartAlbumId?: string;
   limit?: number;
   offset?: number;
   text?: string;
+  ratingMin?: number;
+  ratingMax?: number;
+  dateFrom?: number;
+  dateTo?: number;
+  tagsAny?: string[];
+  tagsAll?: string[];
+  caption?: string;
+  notes?: string;
+  hasGeo?: boolean;
+  mapBounds?: { north: number; south: number; east: number; west: number };
+  nsfwMode?: "exclude" | "only" | "include";
+  archived?: boolean | "only";
+  recentlyDeleted?: boolean;
+  hideLiveCompanions?: boolean;
+  mostRecentN?: number;
 };
 
 export type QueryResult = {
@@ -96,6 +130,60 @@ export type QueryResult = {
   total: number;
   revision: number;
   reset?: boolean;
+  mapPoints?: Array<{ id: string; lat: number; lon: number }>;
+};
+
+export type AlbumSummary = {
+  id: string;
+  name: string;
+  coverFileId: string | null;
+  itemCount: number;
+  sortOrder: number;
+};
+
+export type CollectionSummary = {
+  id: string;
+  name: string;
+  albumIds: string[];
+  sortOrder: number;
+};
+
+export type SmartAlbumSummary = {
+  id: string;
+  name: string;
+  filter: QueryFilter;
+  coverFileId: string | null;
+  sortOrder: number;
+};
+
+export type RecentlyDeletedItem = {
+  id: string;
+  fileId: string;
+  catalogId: string;
+  name: string;
+  originalRelativePath: string;
+  trashedAt: number;
+  expiresAt: number;
+  holdingPath: string | null;
+};
+
+export type UploadBatch = {
+  id: string;
+  profileId: string;
+  locationId: string;
+  catalogId: string;
+  albumId: string | null;
+  duplicatePolicy: "skip" | "keep-both";
+  state: TaskState;
+  files: UploadFileProgress[];
+};
+
+export type UploadFileProgress = {
+  name: string;
+  relativePath: string;
+  state: "pending" | "uploading" | "success" | "skip" | "failure" | "cancelled";
+  fileId?: string;
+  message?: string;
 };
 
 export type TaskProgress = {
@@ -121,6 +209,13 @@ export type HealthResponse = {
   };
 };
 
+export type SessionRestoreState = {
+  profileId: string;
+  browseTarget: string | null;
+  filter: QueryFilter | null;
+  viewMode: string | null;
+};
+
 export type SseEvent =
   | { type: "task.progress"; task: TaskProgress }
   | { type: "task.finished"; task: TaskProgress }
@@ -132,4 +227,5 @@ export type SseEvent =
       reset?: boolean;
     }
   | { type: "profile.changed"; profileId: string }
+  | { type: "upload.progress"; upload: UploadBatch }
   | { type: "health"; health: HealthResponse };

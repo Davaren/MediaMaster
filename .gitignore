@@ -9,6 +9,7 @@ Thumbs.db
 data/
 .mediamaster/
 .mediamaster-devdata/
+.mediamaster-devdata34/
 .smoke-out.log
 .smoke-err.log
 coverage/

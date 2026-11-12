@@ -28,6 +28,7 @@ export class SseHub {
       if (event.type === "catalog.changed" || event.type === "profile.changed") {
         if (event.profileId !== c.profileId) continue;
       }
+      if (event.type === "upload.progress" && event.upload.profileId !== c.profileId) continue;
       try {
         c.res.write(payload);
       } catch {
