@@ -1,0 +1,15 @@
+# Third-party notices
+
+Production dependencies used by MediaMaster and their SPDX licenses (verified at add time):
+
+| Package | License |
+| --- | --- |
+| better-sqlite3 | MIT |
+| chokidar | MIT |
+| exifr | MIT |
+| sharp | Apache-2.0 |
+| react | MIT |
+| react-dom | MIT |
+| react-router-dom | MIT |
+
+Dev/tooling (TypeScript, Vite, Electron, tsx, concurrently, etc.) is not shipped in production builds; still prefer permissive licenses.

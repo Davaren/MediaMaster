@@ -1,0 +1,33 @@
+{
+  "name": "mediamaster",
+  "private": true,
+  "version": "0.1.0",
+  "description": "MediaMaster — personal photo, video, and audio library",
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "build": "npm run build -w @mediamaster/shared && npm run build -w @mediamaster/catalogue && npm run build -w @mediamaster/ai && npm run build -w @mediamaster/gateway && npm run build -w @mediamaster/client",
+    "dev": "npm run build -w @mediamaster/shared && concurrently -k -n gateway,client -c green,cyan \"npm run dev:supervised -w @mediamaster/gateway\" \"npm run dev -w @mediamaster/client\"",
+    "start": "npm run start -w @mediamaster/gateway",
+    "start:supervised": "npm run start:supervised -w @mediamaster/gateway",
+    "check:licenses": "node scripts/check-licenses.mjs",
+    "test": "npm run test -w @mediamaster/shared && npm run test -w @mediamaster/catalogue && npm run test -w @mediamaster/gateway",
+    "typecheck": "npm run typecheck --workspaces --if-present"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2",
+    "typescript": "^5.8.2"
+  },
+  "license": "UNLICENSED",
+  "allowScripts": {
+    "better-sqlite3@11.10.0": true,
+    "sharp@0.33.5": true,
+    "electron@35.7.5": true,
+    "esbuild@0.28.2": true,
+    "esbuild@0.25.12": true
+  }
+}
