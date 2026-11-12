@@ -6,6 +6,8 @@ let gatewayProc = null;
 const repoRoot = path.resolve(__dirname, "../../..");
 
 function startGateway() {
+  // Batch launcher already runs the supervised API; avoid a second process on :8787.
+  if (process.env.MEDIAMASTER_EXTERNAL_GATEWAY === "1") return;
   const entry = path.join(repoRoot, "packages", "gateway", "dist", "main.js");
   gatewayProc = spawn(process.execPath, [entry, "--supervised"], {
     cwd: repoRoot,
