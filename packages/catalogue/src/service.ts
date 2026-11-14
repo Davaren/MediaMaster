@@ -61,7 +61,6 @@ import {
   trashFiles,
 } from "./trash.js";
 import {
-  backupPhoneBrowserCategories,
   detectBackupRoot,
   findNestedBackupRoots,
   getRememberedPassword,
@@ -72,10 +71,21 @@ import {
   setUnlockCheckpoint,
   tryBackupPassword,
   type BackupKind,
+  type PhoneBrowserCategory,
 } from "./backups/index.js";
 import { materializeBackupForScan, resolveCatalogMediaRoot } from "./backups/materialize.js";
 import { applyPhotosSqliteFallback } from "./backups/photosDb.js";
 import { linkMessageAttachments } from "./backups/messageLink.js";
+import { phoneBrowserPayload, type PhoneBrowserPayload } from "./backups/phoneBrowser.js";
+import {
+  listAppChats,
+  listAppFiles,
+  listChatMessages,
+  listPhoneCategory,
+  mediaRootFor,
+  resolveAppFilePath,
+  type PhoneListItem,
+} from "./backups/phoneData.js";
 import {
   findExactDuplicates,
   findSimilarDuplicates,
@@ -425,11 +435,68 @@ export class CatalogService {
     };
   }
 
-  phoneBrowserForCatalog(catalogId: string): Record<string, boolean> {
+  phoneBrowserForCatalog(catalogId: string): PhoneBrowserPayload {
     const info = this.catalogInfo(catalogId);
     if (!info) throw Object.assign(new Error("not_found"), { code: "not_found" });
     const kind = (info.backupKind as BackupKind | null) ?? detectBackupRoot(info.rootPath)?.kind;
-    return backupPhoneBrowserCategories(info.rootPath, kind ?? undefined);
+    return phoneBrowserPayload(
+      this.getCatalogDb(catalogId),
+      info.rootPath,
+      kind ?? undefined,
+      this.dataDir,
+      catalogId,
+    );
+  }
+
+  phoneCategoryList(
+    catalogId: string,
+    category: PhoneBrowserCategory,
+    search?: string,
+  ): PhoneListItem[] {
+    const info = this.catalogInfo(catalogId);
+    if (!info) throw Object.assign(new Error("not_found"), { code: "not_found" });
+    const kind = (info.backupKind as BackupKind | null) ?? detectBackupRoot(info.rootPath)?.kind;
+    const mediaRoot = mediaRootFor(this.getCatalogDb(catalogId), this.dataDir, catalogId, info.rootPath);
+    return listPhoneCategory(category, {
+      backupRoot: info.rootPath,
+      mediaRoot,
+      kind,
+      search,
+      catalogDb: this.getCatalogDb(catalogId),
+    });
+  }
+
+  phoneChatMessages(catalogId: string, chatId: string, opts: { beforeId?: string; limit?: number } = {}) {
+    const info = this.catalogInfo(catalogId);
+    if (!info) throw Object.assign(new Error("not_found"), { code: "not_found" });
+    const mediaRoot = mediaRootFor(this.getCatalogDb(catalogId), this.dataDir, catalogId, info.rootPath);
+    return listChatMessages(chatId, {
+      backupRoot: info.rootPath,
+      mediaRoot,
+      beforeId: opts.beforeId,
+      limit: opts.limit,
+    });
+  }
+
+  phoneAppChats(catalogId: string, app: "whatsapp" | "telegram") {
+    const info = this.catalogInfo(catalogId);
+    if (!info) throw Object.assign(new Error("not_found"), { code: "not_found" });
+    const mediaRoot = mediaRootFor(this.getCatalogDb(catalogId), this.dataDir, catalogId, info.rootPath);
+    return listAppChats(app, { backupRoot: info.rootPath, mediaRoot });
+  }
+
+  phoneAppFiles(catalogId: string, appId: string, subpath?: string) {
+    const info = this.catalogInfo(catalogId);
+    if (!info) throw Object.assign(new Error("not_found"), { code: "not_found" });
+    const mediaRoot = mediaRootFor(this.getCatalogDb(catalogId), this.dataDir, catalogId, info.rootPath);
+    return listAppFiles(appId, { backupRoot: info.rootPath, mediaRoot, subpath });
+  }
+
+  phoneAppFilePath(catalogId: string, appId: string, filePath: string): string | null {
+    const info = this.catalogInfo(catalogId);
+    if (!info) return null;
+    const mediaRoot = mediaRootFor(this.getCatalogDb(catalogId), this.dataDir, catalogId, info.rootPath);
+    return resolveAppFilePath(appId, filePath, { mediaRoot });
   }
 
   async unlockBackupMount(opts: {

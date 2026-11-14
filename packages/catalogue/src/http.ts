@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import http from "node:http";
+import path from "node:path";
 import { apiError, needsPlaybackTranscode } from "@mediamaster/shared";
 import { openPlayableVideo } from "./playback.js";
 import type { CatalogService } from "./service.js";
@@ -1058,7 +1059,7 @@ export function createCatalogueServer(
       if (req.method === "GET" && pathname.match(/^\/catalogs\/[^/]+\/phone-browser$/)) {
         const catalogId = pathname.split("/")[2];
         try {
-          send(res, 200, { categories: service.phoneBrowserForCatalog(catalogId) });
+          send(res, 200, service.phoneBrowserForCatalog(catalogId));
         } catch (e) {
           const code = (e as Error & { code?: string }).code;
           send(
@@ -1069,6 +1070,115 @@ export function createCatalogueServer(
         }
         return;
       }
+
+      if (req.method === "GET" && pathname.match(/^\/catalogs\/[^/]+\/phone\/[^/]+$/)) {
+        const parts = pathname.split("/");
+        const catalogId = parts[2];
+        const category = parts[4] as
+          | "messages"
+          | "contacts"
+          | "calendar"
+          | "notes"
+          | "email"
+          | "calls"
+          | "voicemail"
+          | "web"
+          | "apps"
+          | "music"
+          | "camera";
+        try {
+          send(res, 200, {
+            items: service.phoneCategoryList(catalogId, category, url.searchParams.get("search") || undefined),
+          });
+        } catch (e) {
+          const code = (e as Error & { code?: string }).code;
+          send(
+            res,
+            code === "not_found" ? 404 : 400,
+            apiError(code === "not_found" ? "not_found" : "invalid", e instanceof Error ? e.message : "phone list failed"),
+          );
+        }
+        return;
+      }
+
+      if (req.method === "GET" && pathname.match(/^\/catalogs\/[^/]+\/phone\/messages\/chats\/[^/]+$/)) {
+        const parts = pathname.split("/");
+        const catalogId = parts[2];
+        const chatId = parts[6];
+        try {
+          send(res, 200, {
+            items: service.phoneChatMessages(catalogId, chatId, {
+              beforeId: url.searchParams.get("beforeId") || undefined,
+              limit: url.searchParams.get("limit") ? Number(url.searchParams.get("limit")) : undefined,
+            }),
+          });
+        } catch (e) {
+          const code = (e as Error & { code?: string }).code;
+          send(
+            res,
+            code === "not_found" ? 404 : 400,
+            apiError(code === "not_found" ? "not_found" : "invalid", e instanceof Error ? e.message : "chat failed"),
+          );
+        }
+        return;
+      }
+
+      if (req.method === "GET" && pathname.match(/^\/catalogs\/[^/]+\/phone\/apps\/[^/]+\/chats$/)) {
+        const parts = pathname.split("/");
+        const catalogId = parts[2];
+        const app = parts[5] as "whatsapp" | "telegram";
+        try {
+          send(res, 200, { items: service.phoneAppChats(catalogId, app) });
+        } catch (e) {
+          const code = (e as Error & { code?: string }).code;
+          send(
+            res,
+            code === "not_found" ? 404 : 400,
+            apiError(code === "not_found" ? "not_found" : "invalid", e instanceof Error ? e.message : "app chats failed"),
+          );
+        }
+        return;
+      }
+
+      if (req.method === "GET" && pathname.match(/^\/catalogs\/[^/]+\/phone\/apps\/[^/]+\/files$/)) {
+        const parts = pathname.split("/");
+        const catalogId = parts[2];
+        const appId = parts[5];
+        try {
+          send(res, 200, {
+            items: service.phoneAppFiles(catalogId, appId, url.searchParams.get("path") || undefined),
+          });
+        } catch (e) {
+          const code = (e as Error & { code?: string }).code;
+          send(
+            res,
+            code === "not_found" ? 404 : 400,
+            apiError(code === "not_found" ? "not_found" : "invalid", e instanceof Error ? e.message : "app files failed"),
+          );
+        }
+        return;
+      }
+
+      if (req.method === "GET" && pathname.match(/^\/catalogs\/[^/]+\/phone\/apps\/[^/]+\/file$/)) {
+        const parts = pathname.split("/");
+        const catalogId = parts[2];
+        const appId = parts[5];
+        const filePath = url.searchParams.get("path") || "";
+        const abs = service.phoneAppFilePath(catalogId, appId, filePath);
+        if (!abs) {
+          send(res, 404, apiError("not_found", "File not found"));
+          return;
+        }
+        const st = fs.statSync(abs);
+        res.writeHead(200, {
+          "Content-Type": "application/octet-stream",
+          "Content-Length": st.size,
+          "Content-Disposition": `attachment; filename="${path.basename(abs)}"`,
+        });
+        fs.createReadStream(abs).pipe(res);
+        return;
+      }
+
       if (req.method === "POST" && pathname === "/export/library") {
         const body = (await readJson(req)) as {
           catalogId?: string;
