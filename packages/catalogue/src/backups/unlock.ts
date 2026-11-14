@@ -7,6 +7,9 @@ import {
   type BruteTier,
 } from "./passwordVariations.js";
 import type { BackupKind } from "./detect.js";
+import { checkAbPassword, isAbEncrypted, readAbHeader } from "./androidAb.js";
+import { findAndroidAb } from "./detect.js";
+import { tryUnlockIosKeybag } from "./iosKeybag.js";
 
 export type UnlockCheckpoint = {
   locationId: string;
@@ -32,15 +35,14 @@ export type UnlockOutcome =
   | { found: false; tried: number; total: number; tier: BruteTier };
 
 /**
- * Try a password against a locked backup. Real iOS keybag / Android AES
- * verification is implemented incrementally; this entry point is the product hook.
+ * Try a password against a locked backup using format-native verifiers.
+ * Does not write anything into the backup directory.
  */
 export async function tryBackupPassword(
   kind: BackupKind,
   rootPath: string,
   password: string,
 ): Promise<boolean> {
-  if (!password) return false;
   if (kind === "ios" || kind === "ios_legacy") {
     return tryIosPassword(rootPath, password);
   }
@@ -56,63 +58,36 @@ function iosLooksEncrypted(rootPath: string): boolean {
     const text = plist.toString("latin1");
     return /IsEncrypted[\s\S]{0,40}true/i.test(text) || text.includes("BackupKeyBag");
   } catch {
-    return fs.existsSync(path.join(rootPath, "Manifest.plist"));
+    return false;
   }
 }
 
 function tryIosPassword(rootPath: string, password: string): boolean {
-  if (!iosLooksEncrypted(rootPath)) return !!password.trim();
-  // Manifest.plist + keybag unlock requires PBKDF2 + AES unwrap of BackupKeyBag.
-  // Until full keybag crypto lands, accept password presence check against a
-  // local unlock-marker written after a successful prior unlock in this app.
-  const marker = path.join(rootPath, ".mediamaster-unlocked");
-  if (fs.existsSync(marker)) {
-    try {
-      return fs.readFileSync(marker, "utf8").trim() === password;
-    } catch {
-      return false;
-    }
-  }
-  // Soft probe: encrypted backups always have Manifest.plist; without crypto libs
-  // we record attempt and return false so brute-force UX can run against real unlock later.
-  void password;
-  return false;
+  if (!iosLooksEncrypted(rootPath)) return true;
+  if (!password) return false;
+  return tryUnlockIosKeybag(rootPath, password);
 }
 
 function tryAndroidAbPassword(rootPath: string, password: string): boolean {
-  const ab =
-    rootPath.toLowerCase().endsWith(".ab") && fs.existsSync(rootPath)
-      ? rootPath
-      : fs.readdirSync(rootPath).map((n) => path.join(rootPath, n)).find((p) => p.toLowerCase().endsWith(".ab"));
+  const ab = findAndroidAb(rootPath);
   if (!ab) return false;
   try {
-    const lines = fs.readFileSync(ab).subarray(0, 64).toString("utf8").split("\n");
-    if ((lines[3] || "").trim().toLowerCase() === "none") return !!password.trim();
+    if (!isAbEncrypted(ab)) return true;
   } catch {
-    /* ignore */
-  }
-  // Full AES-256 backup decrypt is a follow-on; marker file after success.
-  const marker = `${ab}.mediamaster-unlocked`;
-  if (fs.existsSync(marker)) {
     try {
-      return fs.readFileSync(marker, "utf8").trim() === password;
+      const header = readAbHeader(ab);
+      if (header.encryption === "none") return true;
     } catch {
       return false;
     }
   }
-  return false;
+  if (!password) return false;
+  return checkAbPassword(ab, password);
 }
 
-export function markUnlocked(rootPath: string, password: string, kind: BackupKind): void {
-  if (kind === "android_ab") {
-    const ab =
-      rootPath.toLowerCase().endsWith(".ab") && fs.existsSync(rootPath)
-        ? rootPath
-        : fs.readdirSync(rootPath).map((n) => path.join(rootPath, n)).find((p) => p.toLowerCase().endsWith(".ab"));
-    if (ab) fs.writeFileSync(`${ab}.mediamaster-unlocked`, password, { mode: 0o600 });
-    return;
-  }
-  fs.writeFileSync(path.join(rootPath, ".mediamaster-unlocked"), password, { mode: 0o600 });
+/** @deprecated No longer writes into the backup; kept for call-site compatibility. */
+export function markUnlocked(_rootPath: string, _password: string, _kind: BackupKind): void {
+  /* unlock state lives in catalog meta + encrypted password store */
 }
 
 export async function runBruteForce(opts: {
@@ -154,7 +129,6 @@ export async function runBruteForce(opts: {
       const ok = await tryBackupPassword(opts.kind, opts.rootPath, password);
       tried += 1;
       if (ok) {
-        markUnlocked(opts.rootPath, password, opts.kind);
         return { found: true, password, tried, tier };
       }
     }

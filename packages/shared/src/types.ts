@@ -104,6 +104,9 @@ export type ItemSummary = {
   hasEdits?: boolean;
   stackId?: string | null;
   backupSource?: "camera" | "messages" | "music" | "other" | null;
+  messageChatId?: string | null;
+  messageId?: string | null;
+  originPath?: string | null;
 };
 
 export type ItemDetail = ItemSummary & {

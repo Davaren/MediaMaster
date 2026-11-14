@@ -29,6 +29,9 @@ type FileRow = {
   place_country?: string | null;
   place_city?: string | null;
   backup_source?: string | null;
+  origin_path?: string | null;
+  message_chat_id?: string | null;
+  message_id?: string | null;
 };
 
 type OverlayRow = {
@@ -85,7 +88,8 @@ export function queryCatalog(
     .prepare(
       `SELECT id, relative_path, name, kind, size, mtime, width, height, duration, capture_time,
               missing, is_raw, has_thumb, file_gps_lat, file_gps_lon, camera,
-              live_primary_id, live_companion_id, place_country, place_city, backup_source
+              live_primary_id, live_companion_id, place_country, place_city, backup_source,
+              origin_path, message_chat_id, message_id
        FROM file ${whereSql} ORDER BY ${order}`,
     )
     .all(...params) as FileRow[];
@@ -270,7 +274,8 @@ export function getItem(
     .prepare(
       `SELECT id, relative_path, name, kind, size, mtime, width, height, duration, capture_time,
               missing, is_raw, has_thumb, file_gps_lat, file_gps_lon, camera,
-              live_primary_id, live_companion_id, place_country, place_city, backup_source
+              live_primary_id, live_companion_id, place_country, place_city, backup_source,
+              origin_path, message_chat_id, message_id
        FROM file WHERE id = ? AND missing = 0`,
     )
     .get(fileId) as FileRow | undefined;
@@ -534,6 +539,9 @@ function toSummary(catalogId: string, r: FileRow, lookups: QueryLookups): ItemSu
     hasEdits: lookups.edits.has(r.id),
     stackId: lookups.stackByFile.get(r.id) ?? null,
     backupSource: (r.backup_source as ItemSummary["backupSource"]) ?? null,
+    messageChatId: r.message_chat_id ?? null,
+    messageId: r.message_id ?? null,
+    originPath: r.origin_path ?? null,
   };
 }
 

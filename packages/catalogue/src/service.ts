@@ -74,6 +74,8 @@ import {
   type BackupKind,
 } from "./backups/index.js";
 import { materializeBackupForScan, resolveCatalogMediaRoot } from "./backups/materialize.js";
+import { applyPhotosSqliteFallback } from "./backups/photosDb.js";
+import { linkMessageAttachments } from "./backups/messageLink.js";
 import {
   findExactDuplicates,
   findSimilarDuplicates,
@@ -590,9 +592,15 @@ export class CatalogService {
           .prepare(`SELECT id, relative_path, name FROM file WHERE id = ? AND missing = 0`)
           .get(fileId) as { id: string; relative_path: string; name: string } | undefined;
         if (!row) continue;
-        const backupSource = mount.kind === "backup" || mount.kind === "takeout" || mount.kind === "icloud_stub";
+        const backupSource =
+          mount.kind === "backup" ||
+          mount.kind === "takeout" ||
+          mount.kind === "icloud_stub" ||
+          !!this.getMeta(mount.catalogId, "location_kind");
         const copyOnly = backupSource || mount.catalogId !== opts.destCatalogId;
-        const from = path.join(mount.rootPath, row.relative_path);
+        const mediaRoot =
+          this.mediaRootForCatalog(mount.catalogId) ?? mount.rootPath;
+        const from = path.join(mediaRoot, row.relative_path);
         const to = path.join(destMount.rootPath, opts.destRelative, row.name);
         items.push({
           fileId: row.id,
@@ -749,6 +757,25 @@ export class CatalogService {
             hooks,
             this.priorityIds,
           );
+        }
+        if (!hooks.shouldCancel() && locationKind && (locationKind === "ios" || locationKind === "ios_legacy")) {
+          try {
+            applyPhotosSqliteFallback(db, info.rootPath);
+          } catch (e) {
+            console.error("[scan] Photos.sqlite fallback failed", e);
+          }
+        }
+        if (
+          !hooks.shouldCancel() &&
+          locationKind &&
+          locationKind !== "takeout" &&
+          locationKind !== "icloud_stub"
+        ) {
+          try {
+            linkMessageAttachments(db, info.rootPath, this.dataDir, catalogId);
+          } catch (e) {
+            console.error("[scan] message link failed", e);
+          }
         }
         const revision = (
           db.prepare(`SELECT COALESCE(MAX(revision), 0) AS r FROM change_log`).get() as {
