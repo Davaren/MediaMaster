@@ -1,6 +1,7 @@
 import { newToken } from "@mediamaster/shared";
 import { openDeploymentDb, getSetting } from "./db/deployment.js";
 import { createGatewayServer } from "./http.js";
+import { importMediaManagerAiSettings } from "./importMediaManagerAi.js";
 import { seedGoogleOauthFromLocalFile } from "./oauthSeed.js";
 import { defaultDataDir, ensureDataLayout } from "./paths.js";
 import { SseHub } from "./sse.js";
@@ -13,6 +14,14 @@ ensureDataLayout(dataDir);
 
 const db = openDeploymentDb(dataDir);
 seedGoogleOauthFromLocalFile(db, dataDir);
+{
+  const aiImport = importMediaManagerAiSettings(db, dataDir);
+  if (aiImport.imported) {
+    console.log(
+      `[gateway] Imported MediaManager AI settings (${aiImport.fields} fields, ${aiImport.secrets} secrets)`,
+    );
+  }
+}
 const bind = getSetting(db, "bind_address") || "127.0.0.1";
 const authRequired = getSetting(db, "auth_required") === "true";
 

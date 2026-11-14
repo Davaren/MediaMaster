@@ -46,17 +46,28 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const refreshSession = useCallback(async () => {
     const s = await clientApi.session();
     setSession(s);
-    try {
-      const restore = await clientApi.getRestore();
-      if (restore.browseTarget && restore.browseTarget !== location.pathname) {
-        // Assumption Q37: restore browse target after session load
-        if (restore.browseTarget.startsWith("/browse") || restore.browseTarget === "/") {
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    void clientApi
+      .getRestore()
+      .then((restore) => {
+        if (cancelled || !restore.browseTarget) return;
+        // Assumption Q37: restore browse target only when landing on home
+        const path = location.pathname;
+        if (path !== "/" && path !== "/browse") return;
+        if (
+          restore.browseTarget !== path &&
+          (restore.browseTarget.startsWith("/browse") || restore.browseTarget === "/")
+        ) {
           history.replaceState(null, "", restore.browseTarget);
         }
-      }
-    } catch {
-      /* optional */
-    }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   const refreshLocations = useCallback(async () => {
@@ -89,6 +100,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
           setHealth(h);
           setConnected(true);
           setError(null);
+          return refreshLocations();
         })
         .catch(() => setConnected(false));
     }, 4000);

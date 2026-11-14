@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
+import { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import {
   apiError,
@@ -12,10 +13,6 @@ import {
   type SseEvent,
 } from "@mediamaster/shared";
 
-const clientDist = path.resolve(
-  path.dirname(fileURLToPath(import.meta.url)),
-  "../../../client/dist",
-);
 import {
   defaultProfileSettings,
   getLocalDefaultProfileId,
@@ -25,7 +22,11 @@ import {
 } from "./db/deployment.js";
 import {
   completeAuth,
+  consumeAuthBridge,
+  issueAuthBridge,
   listProviders,
+  peekReturnOrigin,
+  safeReturnOrigin,
   startAuth,
   updateProvider,
   upsertAccountFromIdentity,
@@ -43,7 +44,25 @@ import type { SseHub } from "./sse.js";
 import type { Supervisor } from "./supervisor.js";
 import type { WorkerClient } from "./workers.js";
 import { handleLibraryRoutes } from "./libraryRoutes.js";
+import { handleAssistantChat, handleAssistantConfirm } from "./assistantRoute.js";
 import { storeSecret, deleteSecret, readSecret } from "./secrets.js";
+import {
+  addKnownPassword,
+  knownPasswordSeeds,
+  listKnownPasswords,
+  removeKnownPassword,
+} from "./knownPasswords.js";
+
+const clientDist = resolveClientDist();
+
+function resolveClientDist(): string {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    path.resolve(here, "../../client/dist"),
+    path.resolve(here, "../../../client/dist"),
+  ];
+  return candidates.find((p) => fs.existsSync(path.join(p, "index.html"))) ?? candidates[0];
+}
 
 function readJson(req: http.IncomingMessage): Promise<unknown> {
   return new Promise((resolve, reject) => {
@@ -82,6 +101,10 @@ function cors(res: http.ServerResponse): void {
   res.end();
 }
 
+function firstHeader(value: string | string[] | undefined): string | undefined {
+  return Array.isArray(value) ? value[0] : value;
+}
+
 function cookieSessionId(req: http.IncomingMessage): string | null {
   const raw = req.headers.cookie || "";
   const m = /(?:^|;\s*)mm_session=([^;]+)/.exec(raw);
@@ -93,6 +116,65 @@ function setSessionCookie(res: http.ServerResponse, sessionId: string): void {
     "Set-Cookie",
     `mm_session=${encodeURIComponent(sessionId)}; Path=/; HttpOnly; SameSite=Lax`,
   );
+}
+
+function stringOrNull(v: unknown): string | null {
+  return typeof v === "string" && v.trim() ? v : null;
+}
+
+function loadProfileSettings(db: DeploymentDb, profileId: string): Record<string, unknown> {
+  const row = db.prepare(`SELECT json FROM profile_setting WHERE profile_id = ?`).get(profileId) as
+    | { json: string }
+    | undefined;
+  return {
+    ...defaultProfileSettings(),
+    ...(row ? (JSON.parse(row.json) as Record<string, unknown>) : {}),
+  };
+}
+
+/** Write-only API key fields → secret_store pointers; never persist plaintext keys. */
+const WRITE_ONLY_API_KEYS: Record<string, string> = {
+  assistantChatApiKey: "assistantChatApiKeyPtr",
+  captionApiKey: "captionApiKeyPtr",
+  imageGenApiKey: "imageGenApiKeyPtr",
+  videoGenApiKey: "videoGenApiKeyPtr",
+};
+
+function scrubProfileSettingsForClient(settings: Record<string, unknown>): Record<string, unknown> {
+  const out = { ...settings };
+  for (const [plain, ptr] of Object.entries(WRITE_ONLY_API_KEYS)) {
+    delete out[plain];
+    if (out[ptr]) {
+      out[`${plain}Set`] = true;
+      delete out[ptr];
+    } else {
+      out[`${plain}Set`] = false;
+    }
+  }
+  // Other secret pointers stay server-side only
+  for (const key of Object.keys(out)) {
+    if (key.endsWith("Ptr")) delete out[key];
+  }
+  return out;
+}
+
+function applyWriteOnlySecrets(
+  db: DeploymentDb,
+  dataDir: string,
+  merged: Record<string, unknown>,
+  body: Record<string, unknown>,
+): void {
+  for (const [plainKey, ptrKey] of Object.entries(WRITE_ONLY_API_KEYS)) {
+    delete merged[plainKey];
+    delete merged[`${plainKey}Set`];
+    const raw = body[plainKey];
+    if (typeof raw !== "string") continue;
+    const value = raw.trim();
+    if (!value) continue;
+    const prev = typeof merged[ptrKey] === "string" ? (merged[ptrKey] as string) : null;
+    if (prev) deleteSecret(db, prev);
+    merged[ptrKey] = storeSecret(db, dataDir, value);
+  }
 }
 
 export type GatewayDeps = {
@@ -151,7 +233,7 @@ export function createGatewayServer(deps: GatewayDeps): http.Server {
     return { session, automation: false as const };
   }
 
-  return http.createServer(async (req, res) => {
+  const server = http.createServer(async (req, res) => {
     try {
       if (req.method === "OPTIONS") {
         cors(res);
@@ -223,14 +305,16 @@ export function createGatewayServer(deps: GatewayDeps): http.Server {
       }
 
       if (req.method === "POST" && pathname === "/api/auth/start") {
-        const body = (await readJson(req)) as { provider?: AuthProviderId };
+        const body = (await readJson(req)) as { provider?: AuthProviderId; returnTo?: string };
         const clientKind = parseClientKind(req.headers["x-client-kind"] as string);
         if (!body.provider) {
           send(res, 400, apiError("invalid", "provider required"));
           return;
         }
+        const hinted = body.returnTo || firstHeader(req.headers.origin) || firstHeader(req.headers.referer);
+        const returnOrigin = safeReturnOrigin(hinted, publicBase);
         try {
-          const result = startAuth(db, dataDir, body.provider, clientKind, publicBase);
+          const result = startAuth(db, dataDir, body.provider, clientKind, publicBase, returnOrigin);
           send(res, 200, result);
         } catch (e) {
           send(res, 400, apiError("invalid", e instanceof Error ? e.message : "auth start failed"));
@@ -242,8 +326,12 @@ export function createGatewayServer(deps: GatewayDeps): http.Server {
         const code = url.searchParams.get("code");
         const state = url.searchParams.get("state");
         const err = url.searchParams.get("error");
+        const returnOrigin = state ? peekReturnOrigin(db, state) : null;
+        const failTo = returnOrigin
+          ? `${returnOrigin}/signin?error=oauth_failed`
+          : `${publicBase}/signin?error=oauth_failed`;
         if (err || !code || !state) {
-          res.writeHead(302, { Location: `${publicBase}/signin?error=oauth_failed` });
+          res.writeHead(302, { Location: failTo });
           res.end();
           return;
         }
@@ -258,16 +346,43 @@ export function createGatewayServer(deps: GatewayDeps): http.Server {
             `INSERT INTO session(id, account_id, active_profile_id, created_at, last_seen, absolute_expiry, client_kind)
              VALUES (?, ?, ?, ?, ?, ?, ?)`,
           ).run(sid, accountId, profileId, now, now, absolute || null, clientKind);
-          setSessionCookie(res, sid);
+          const gatewayOrigin = new URL(publicBase).origin;
+          // Vite (or any other loopback UI) is a different origin from the OAuth callback.
+          // A cookie set here would stick to the gateway host, so hand the session off
+          // through the client origin, where the proxy can store it.
+          if (returnOrigin && returnOrigin !== gatewayOrigin) {
+            const ticket = issueAuthBridge(db, sid);
+            res.writeHead(302, {
+              Location: `${returnOrigin}/api/auth/bridge?ticket=${encodeURIComponent(ticket)}`,
+            });
+            res.end();
+            return;
+          }
           res.writeHead(302, {
             Location: `${publicBase}/browse`,
             "Set-Cookie": `mm_session=${encodeURIComponent(sid)}; Path=/; HttpOnly; SameSite=Lax`,
           });
           res.end();
         } catch {
-          res.writeHead(302, { Location: `${publicBase}/signin?error=oauth_failed` });
+          res.writeHead(302, { Location: failTo });
           res.end();
         }
+        return;
+      }
+
+      if (req.method === "GET" && pathname === "/api/auth/bridge") {
+        const ticket = url.searchParams.get("ticket") || "";
+        const sid = consumeAuthBridge(db, ticket);
+        if (!sid) {
+          res.writeHead(302, { Location: "/signin?error=oauth_failed" });
+          res.end();
+          return;
+        }
+        res.writeHead(302, {
+          Location: "/browse",
+          "Set-Cookie": `mm_session=${encodeURIComponent(sid)}; Path=/; HttpOnly; SameSite=Lax`,
+        });
+        res.end();
         return;
       }
 
@@ -556,10 +671,47 @@ export function createGatewayServer(deps: GatewayDeps): http.Server {
         }
       }
 
+      // —— Known passwords ——
+      if (pathname === "/api/known-passwords" || pathname.startsWith("/api/known-passwords/")) {
+        const ctx = await requireSession(req, res);
+        if (!ctx) return;
+        if (toSessionResponse(db, ctx.session).role === "viewer") {
+          send(res, 403, apiError("forbidden", "Viewers cannot manage known passwords"));
+          return;
+        }
+
+        if (req.method === "GET" && pathname === "/api/known-passwords") {
+          send(res, 200, { passwords: listKnownPasswords(db, dataDir) });
+          return;
+        }
+
+        if (req.method === "POST" && pathname === "/api/known-passwords") {
+          const body = (await readJson(req)) as { password?: string };
+          if (!body.password?.trim()) {
+            send(res, 400, apiError("invalid", "password required"));
+            return;
+          }
+          send(res, 200, addKnownPassword(db, dataDir, body.password));
+          return;
+        }
+
+        if (req.method === "DELETE" && pathname.startsWith("/api/known-passwords/")) {
+          const id = decodeURIComponent(pathname.slice("/api/known-passwords/".length));
+          if (!id || id.includes("/") || id.includes("\\")) {
+            send(res, 400, apiError("invalid", "password id required"));
+            return;
+          }
+          send(res, 200, { passwords: removeKnownPassword(db, dataDir, id) });
+          return;
+        }
+      }
+
       // —— Locations ——
       if (req.method === "GET" && pathname === "/api/locations") {
         const ctx = await requireSession(req, res);
         if (!ctx) return;
+        await collapseDuplicateMounts(db, workers, ctx.session.active_profile_id);
+        await reconcileMountRefcounts(db, workers);
         const mounts = db
           .prepare(
             `SELECT id, catalog_id, label, root_path, kind, offline FROM profile_mount
@@ -575,14 +727,31 @@ export function createGatewayServer(deps: GatewayDeps): http.Server {
         }>;
         const out = [];
         for (const m of mounts) {
-          const infoRes = await workers.catalogue(`/catalogs/${m.catalog_id}/info`);
-          const info = infoRes.ok
-            ? ((await infoRes.json()) as {
+          let info: {
+            mountCount: number;
+            fileCount: number;
+            offline: boolean;
+            backupLocked?: boolean;
+          } = { mountCount: 1, fileCount: 0, offline: true };
+          try {
+            const infoRes = await workers.catalogue(`/catalogs/${m.catalog_id}/info`);
+            if (infoRes.ok) {
+              info = (await infoRes.json()) as {
                 mountCount: number;
                 fileCount: number;
                 offline: boolean;
-              })
-            : { mountCount: 1, fileCount: 0, offline: true };
+                backupLocked?: boolean;
+              };
+            }
+          } catch {
+            info = { mountCount: 1, fileCount: 0, offline: true };
+          }
+          // Trust deployment rows for "shared" UI — catalogue refcounts can go stale.
+          const totalMounts = (
+            db.prepare(`SELECT COUNT(*) AS c FROM profile_mount WHERE catalog_id = ?`).get(m.catalog_id) as {
+              c: number;
+            }
+          ).c;
           out.push({
             id: m.id,
             catalogId: m.catalog_id,
@@ -590,9 +759,9 @@ export function createGatewayServer(deps: GatewayDeps): http.Server {
             path: m.root_path,
             kind: m.kind,
             offline: info.offline || !!m.offline,
-            locked: false,
-            sharedCatalog: info.mountCount > 1,
-            otherMountCount: Math.max(0, info.mountCount - 1),
+            locked: !!info.backupLocked,
+            sharedCatalog: totalMounts > 1,
+            otherMountCount: Math.max(0, totalMounts - 1),
             fileCount: info.fileCount,
             discoverReady: info.fileCount > 0,
           });
@@ -618,10 +787,31 @@ export function createGatewayServer(deps: GatewayDeps): http.Server {
           send(res, 400, apiError("invalid", "path required"));
           return;
         }
-        const ensure = await workers.catalogue("/catalogs/ensure", {
+
+        // Auto-detect phone backup / export at the path itself (Add folder = also mounts backups)
+        const detectRes = await workers.catalogue("/catalogs/detect-backup", {
           method: "POST",
-          body: JSON.stringify({ rootPath: body.path }),
+          body: JSON.stringify({ path: body.path }),
         });
+        const detection = detectRes.ok
+          ? ((await detectRes.json()) as {
+              detection?: { kind: string; locked: boolean; label: string } | null;
+            }).detection
+          : null;
+
+        const ensure = detection
+          ? await workers.catalogue("/catalogs/ensure-backup", {
+              method: "POST",
+              body: JSON.stringify({
+                path: body.path,
+                label: body.label,
+                profileId: ctx.session.active_profile_id,
+              }),
+            })
+          : await workers.catalogue("/catalogs/ensure", {
+              method: "POST",
+              body: JSON.stringify({ rootPath: body.path }),
+            });
         if (!ensure.ok) {
           const err = await ensure.json();
           send(res, ensure.status, err);
@@ -631,43 +821,119 @@ export function createGatewayServer(deps: GatewayDeps): http.Server {
           catalogId: string;
           reused: boolean;
           rootPath: string;
-          offline: boolean;
+          offline?: boolean;
+          kind?: string;
+          locked?: boolean;
         };
+        const rootPath = ensured.rootPath || body.path;
+        const mountKind = detection ? "backup" : body.kind || "folder";
+        await collapseDuplicateMounts(db, workers, ctx.session.active_profile_id);
+        const existing = db
+          .prepare(`SELECT id FROM profile_mount WHERE profile_id = ? AND catalog_id = ?`)
+          .get(ctx.session.active_profile_id, ensured.catalogId) as { id: string } | undefined;
+        if (existing) {
+          const scan = await workers.catalogue(`/catalogs/${ensured.catalogId}/rescan`, {
+            method: "POST",
+            body: JSON.stringify({ profileId: ctx.session.active_profile_id }),
+          });
+          const scanBody = scan.ok ? ((await scan.json()) as { task?: unknown }) : null;
+          const nested = await mountNestedBackups(
+            db,
+            workers,
+            ctx.session.active_profile_id,
+            existing.id,
+            rootPath,
+          );
+          sse.broadcast({ type: "profile.changed", profileId: ctx.session.active_profile_id });
+          send(res, 200, {
+            locationId: existing.id,
+            catalogId: ensured.catalogId,
+            reused: true,
+            alreadyMounted: true,
+            kind: mountKind,
+            locked: !!detection?.locked,
+            nested,
+            task: scanBody?.task ?? null,
+          });
+          return;
+        }
+        const mountId = newId();
+        const label =
+          body.label || detection?.label || path.basename(rootPath) || "Library";
+        try {
+          db.prepare(
+            `INSERT INTO profile_mount(id, profile_id, catalog_id, label, label_customized, sort_order, root_path, kind, offline)
+             VALUES (?, ?, ?, ?, 0, 0, ?, ?, ?)`,
+          ).run(
+            mountId,
+            ctx.session.active_profile_id,
+            ensured.catalogId,
+            label,
+            rootPath,
+            mountKind,
+            ensured.offline ? 1 : 0,
+          );
+        } catch (e) {
+          if (!isUniqueConstraintError(e)) throw e;
+          const raced = db
+            .prepare(`SELECT id FROM profile_mount WHERE profile_id = ? AND catalog_id = ?`)
+            .get(ctx.session.active_profile_id, ensured.catalogId) as { id: string } | undefined;
+          if (raced) {
+            const nested = await mountNestedBackups(
+              db,
+              workers,
+              ctx.session.active_profile_id,
+              raced.id,
+              rootPath,
+            );
+            sse.broadcast({ type: "profile.changed", profileId: ctx.session.active_profile_id });
+            send(res, 200, {
+              locationId: raced.id,
+              catalogId: ensured.catalogId,
+              reused: true,
+              alreadyMounted: true,
+              kind: mountKind,
+              locked: !!detection?.locked,
+              nested,
+              task: null,
+            });
+            return;
+          }
+          throw e;
+        }
         await workers.catalogue("/catalogs/mount-count", {
           method: "POST",
           body: JSON.stringify({ catalogId: ensured.catalogId, delta: 1 }),
         });
-        const mountId = newId();
-        const label = body.label || path.basename(ensured.rootPath) || "Library";
-        db.prepare(
-          `INSERT INTO profile_mount(id, profile_id, catalog_id, label, label_customized, sort_order, root_path, kind, offline)
-           VALUES (?, ?, ?, ?, 0, 0, ?, ?, ?)`,
-        ).run(
-          mountId,
-          ctx.session.active_profile_id,
-          ensured.catalogId,
-          label,
-          ensured.rootPath,
-          body.kind || "folder",
-          ensured.offline ? 1 : 0,
-        );
         const scan = await workers.catalogue(`/catalogs/${ensured.catalogId}/rescan`, {
           method: "POST",
           body: JSON.stringify({ profileId: ctx.session.active_profile_id }),
         });
         const scanBody = scan.ok ? await scan.json() : null;
-        await workers.catalogue("/watch/enable", {
-          method: "POST",
-          body: JSON.stringify({
-            catalogId: ensured.catalogId,
-            profileId: ctx.session.active_profile_id,
-          }),
-        });
+        if (mountKind === "folder") {
+          await workers.catalogue("/watch/enable", {
+            method: "POST",
+            body: JSON.stringify({
+              catalogId: ensured.catalogId,
+              profileId: ctx.session.active_profile_id,
+            }),
+          });
+        }
+        const nested = await mountNestedBackups(
+          db,
+          workers,
+          ctx.session.active_profile_id,
+          mountId,
+          rootPath,
+        );
         sse.broadcast({ type: "profile.changed", profileId: ctx.session.active_profile_id });
         send(res, 200, {
           locationId: mountId,
           catalogId: ensured.catalogId,
           reused: ensured.reused,
+          kind: mountKind,
+          locked: !!detection?.locked,
+          nested,
           task: (scanBody as { task?: unknown } | null)?.task ?? null,
         });
         return;
@@ -677,10 +943,14 @@ export function createGatewayServer(deps: GatewayDeps): http.Server {
         const ctx = await requireSession(req, res);
         if (!ctx) return;
         const body = (await readJson(req)) as { locationId?: string; newPath?: string };
+        if (toSessionResponse(db, ctx.session).role === "viewer") {
+          send(res, 403, apiError("viewer_readonly", "Viewer cannot change locations"));
+          return;
+        }
         const mount = db
           .prepare(`SELECT * FROM profile_mount WHERE id = ? AND profile_id = ?`)
           .get(body.locationId, ctx.session.active_profile_id) as
-          | { id: string; catalog_id: string }
+          | { id: string; catalog_id: string; kind: string }
           | undefined;
         if (!mount || !body.newPath) {
           send(res, 400, apiError("invalid", "locationId and newPath required"));
@@ -694,15 +964,132 @@ export function createGatewayServer(deps: GatewayDeps): http.Server {
           send(res, rel.status, await rel.json());
           return;
         }
-        db.prepare(`UPDATE profile_mount SET root_path = ?, offline = 0 WHERE id = ?`).run(
+        db.prepare(`UPDATE profile_mount SET root_path = ?, offline = 0 WHERE catalog_id = ?`).run(
           body.newPath,
-          mount.id,
+          mount.catalog_id,
         );
-        send(res, 200, await rel.json());
+        const nested =
+          mount.kind !== "backup"
+            ? await mountNestedBackups(
+                db,
+                workers,
+                ctx.session.active_profile_id,
+                mount.id,
+                body.newPath,
+              )
+            : [];
+        sse.broadcast({ type: "profile.changed", profileId: ctx.session.active_profile_id });
+        const relBody = (await rel.json()) as Record<string, unknown>;
+        send(res, 200, { ...relBody, nested });
         return;
       }
 
       if (req.method === "POST" && pathname.match(/^\/api\/locations\/[^/]+\/rescan$/)) {
+        const ctx = await requireSession(req, res);
+        if (!ctx) return;
+        const locationId = pathname.split("/")[3];
+        if (toSessionResponse(db, ctx.session).role === "viewer") {
+          send(res, 403, apiError("viewer_readonly", "Viewer cannot change locations"));
+          return;
+        }
+        const mount = db
+          .prepare(
+            `SELECT catalog_id, root_path, kind FROM profile_mount WHERE id = ? AND profile_id = ?`,
+          )
+          .get(locationId, ctx.session.active_profile_id) as
+          | { catalog_id: string; root_path: string | null; kind: string }
+          | undefined;
+        if (!mount) {
+          send(res, 404, apiError("not_found", "Location not found"));
+          return;
+        }
+        const scan = await workers.catalogue(`/catalogs/${mount.catalog_id}/rescan`, {
+          method: "POST",
+          body: JSON.stringify({ profileId: ctx.session.active_profile_id }),
+        });
+        const nested =
+          mount.kind !== "backup" && mount.root_path
+            ? await mountNestedBackups(
+                db,
+                workers,
+                ctx.session.active_profile_id,
+                locationId,
+                mount.root_path,
+              )
+            : [];
+        if (nested.length) {
+          sse.broadcast({ type: "profile.changed", profileId: ctx.session.active_profile_id });
+        }
+        const scanBody = (await scan.json().catch(() => ({}))) as Record<string, unknown>;
+        send(res, scan.status, { ...scanBody, nested });
+        return;
+      }
+
+      if (req.method === "POST" && pathname.match(/^\/api\/locations\/[^/]+\/unlock$/)) {
+        const ctx = await requireSession(req, res);
+        if (!ctx) return;
+        if (toSessionResponse(db, ctx.session).role === "viewer") {
+          send(res, 403, apiError("viewer_readonly", "Viewer cannot unlock backups"));
+          return;
+        }
+        const locationId = pathname.split("/")[3];
+        const mount = db
+          .prepare(`SELECT catalog_id, kind FROM profile_mount WHERE id = ? AND profile_id = ?`)
+          .get(locationId, ctx.session.active_profile_id) as { catalog_id: string; kind: string } | undefined;
+        if (!mount) {
+          send(res, 404, apiError("not_found", "Location not found"));
+          return;
+        }
+        const body = (await readJson(req)) as { password?: string; rememberPassword?: boolean };
+        if (!body.password) {
+          send(res, 400, apiError("invalid", "password required"));
+          return;
+        }
+        const r = await workers.catalogue(`/catalogs/${mount.catalog_id}/unlock`, {
+          method: "POST",
+          body: JSON.stringify({
+            profileId: ctx.session.active_profile_id,
+            locationId,
+            password: body.password,
+            rememberPassword: !!body.rememberPassword,
+          }),
+        });
+        send(res, r.status, await r.json());
+        sse.broadcast({ type: "profile.changed", profileId: ctx.session.active_profile_id });
+        return;
+      }
+
+      if (req.method === "POST" && pathname.match(/^\/api\/locations\/[^/]+\/brute-unlock$/)) {
+        const ctx = await requireSession(req, res);
+        if (!ctx) return;
+        if (toSessionResponse(db, ctx.session).role === "viewer") {
+          send(res, 403, apiError("viewer_readonly", "Viewer cannot unlock backups"));
+          return;
+        }
+        const locationId = pathname.split("/")[3];
+        const mount = db
+          .prepare(`SELECT catalog_id FROM profile_mount WHERE id = ? AND profile_id = ?`)
+          .get(locationId, ctx.session.active_profile_id) as { catalog_id: string } | undefined;
+        if (!mount) {
+          send(res, 404, apiError("not_found", "Location not found"));
+          return;
+        }
+        const body = (await readJson(req)) as { resume?: boolean };
+        const seeds = knownPasswordSeeds(db, dataDir);
+        const r = await workers.catalogue(`/catalogs/${mount.catalog_id}/brute-unlock`, {
+          method: "POST",
+          body: JSON.stringify({
+            profileId: ctx.session.active_profile_id,
+            locationId,
+            seedPasswords: seeds,
+            resume: !!body.resume,
+          }),
+        });
+        send(res, r.status, await r.json());
+        return;
+      }
+
+      if (req.method === "GET" && pathname.match(/^\/api\/locations\/[^/]+\/phone-browser$/)) {
         const ctx = await requireSession(req, res);
         if (!ctx) return;
         const locationId = pathname.split("/")[3];
@@ -713,11 +1100,8 @@ export function createGatewayServer(deps: GatewayDeps): http.Server {
           send(res, 404, apiError("not_found", "Location not found"));
           return;
         }
-        const scan = await workers.catalogue(`/catalogs/${mount.catalog_id}/rescan`, {
-          method: "POST",
-          body: JSON.stringify({ profileId: ctx.session.active_profile_id }),
-        });
-        send(res, scan.status, await scan.json());
+        const r = await workers.catalogue(`/catalogs/${mount.catalog_id}/phone-browser`);
+        send(res, r.status, await r.json());
         return;
       }
 
@@ -729,16 +1113,33 @@ export function createGatewayServer(deps: GatewayDeps): http.Server {
           mode?: "detach" | "keep-caches" | "purge";
         };
         const mode = body.mode || "detach";
+        if (toSessionResponse(db, ctx.session).role === "viewer") {
+          send(res, 403, apiError("viewer_readonly", "Viewer cannot change locations"));
+          return;
+        }
         const mount = db
           .prepare(`SELECT * FROM profile_mount WHERE id = ? AND profile_id = ?`)
-          .get(locationId, ctx.session.active_profile_id) as
-          | { id: string; catalog_id: string }
-          | undefined;
+          .get(locationId, ctx.session.active_profile_id) as MountRow | undefined;
         if (!mount) {
           send(res, 404, apiError("not_found", "Location not found"));
           return;
         }
+        const others = db
+          .prepare(`SELECT COUNT(*) AS c FROM profile_mount WHERE catalog_id = ? AND id != ?`)
+          .get(mount.catalog_id, mount.id) as { c: number };
+        if (mode === "purge" && others.c > 0) {
+          send(
+            res,
+            409,
+            apiError("catalog_in_use", "Purge blocked while another profile mounts this catalog"),
+          );
+          return;
+        }
         db.prepare(`DELETE FROM profile_mount WHERE id = ?`).run(mount.id);
+        // Nested backups remain as locations; drop the dangling parent pointer.
+        db.prepare(`UPDATE profile_mount SET parent_mount_id = NULL WHERE parent_mount_id = ?`).run(
+          mount.id,
+        );
         const countRes = await workers.catalogue("/catalogs/mount-count", {
           method: "POST",
           body: JSON.stringify({ catalogId: mount.catalog_id, delta: -1 }),
@@ -746,6 +1147,11 @@ export function createGatewayServer(deps: GatewayDeps): http.Server {
         const { mountCount } = (await countRes.json()) as { mountCount: number };
         if (mode === "purge") {
           if (mountCount > 0) {
+            restoreMount(db, mount);
+            await workers.catalogue("/catalogs/mount-count", {
+              method: "POST",
+              body: JSON.stringify({ catalogId: mount.catalog_id, delta: 1 }),
+            });
             send(
               res,
               409,
@@ -757,14 +1163,24 @@ export function createGatewayServer(deps: GatewayDeps): http.Server {
             method: "POST",
             body: "{}",
           });
+          if (!purge.ok) {
+            restoreMount(db, mount);
+            await workers.catalogue("/catalogs/mount-count", {
+              method: "POST",
+              body: JSON.stringify({ catalogId: mount.catalog_id, delta: 1 }),
+            });
+          }
+          sse.broadcast({ type: "profile.changed", profileId: ctx.session.active_profile_id });
           send(res, purge.status, await purge.json());
           return;
         }
-        // detach / keep-caches: mount removed; caches remain unless purge
-        await workers.catalogue("/watch/disable", {
-          method: "POST",
-          body: JSON.stringify({ catalogId: mount.catalog_id }),
-        });
+        if (mountCount === 0) {
+          await workers.catalogue("/watch/disable", {
+            method: "POST",
+            body: JSON.stringify({ catalogId: mount.catalog_id }),
+          });
+        }
+        sse.broadcast({ type: "profile.changed", profileId: ctx.session.active_profile_id });
         send(res, 200, { ok: true, mode, mountCount });
         return;
       }
@@ -805,7 +1221,7 @@ export function createGatewayServer(deps: GatewayDeps): http.Server {
         const r = await workers.catalogue("/query", {
           method: "POST",
           body: JSON.stringify({
-            catalogIds: mounts.map((m) => m.catalog_id),
+            catalogIds: [...new Set(mounts.map((m) => m.catalog_id))],
             profileId: ctx.session.active_profile_id,
             filter,
             restriction: session.restriction,
@@ -849,16 +1265,30 @@ export function createGatewayServer(deps: GatewayDeps): http.Server {
             `/media/${fileId}?catalogId=${encodeURIComponent(m.catalog_id)}&variant=${encodeURIComponent(variant)}&profileId=${encodeURIComponent(ctx.session.active_profile_id)}`,
             { headers: rangeHeaders(req) },
           );
-          if (upstream.status === 404) continue;
-          res.writeHead(upstream.status, {
+          if (upstream.status === 404) {
+            await upstream.body?.cancel().catch(() => undefined);
+            continue;
+          }
+          req.socket?.setTimeout(0);
+          const headers: Record<string, string | number> = {
             "Content-Type": upstream.headers.get("Content-Type") || "application/octet-stream",
-            "Content-Length": upstream.headers.get("Content-Length") || undefined,
-            "Accept-Ranges": "bytes",
-            "Content-Range": upstream.headers.get("Content-Range") || undefined,
             "Access-Control-Allow-Origin": "*",
+          };
+          for (const name of ["Content-Length", "Content-Range", "Accept-Ranges", "Cache-Control"]) {
+            const value = upstream.headers.get(name);
+            if (value) headers[name] = value;
+          }
+          res.writeHead(upstream.status, headers);
+          if (!upstream.body) {
+            res.end();
+            return;
+          }
+          const body = Readable.fromWeb(upstream.body as import("node:stream/web").ReadableStream);
+          body.on("error", () => {
+            if (!res.writableEnded) res.destroy();
           });
-          const buf = Buffer.from(await upstream.arrayBuffer());
-          res.end(buf);
+          res.on("close", () => body.destroy());
+          body.pipe(res);
           return;
         }
         send(res, 404, apiError("not_found", "Media not found"));
@@ -892,7 +1322,13 @@ export function createGatewayServer(deps: GatewayDeps): http.Server {
         pathname === "/api/duplicates/scan" ||
         pathname === "/api/organize/plan" ||
         pathname === "/api/organize/apply" ||
+        pathname === "/api/organize/send-copy/plan" ||
+        pathname === "/api/organize/send-copy/apply" ||
+        pathname === "/api/organize/empty-folders" ||
+        pathname === "/api/jobs/repair-scan" ||
+        pathname === "/api/jobs/straighten" ||
         pathname === "/api/export/library" ||
+        (pathname.match(/^\/api\/people\/[^/]+\/character-sheets$/) !== null) ||
         (pathname.match(/^\/api\/items\/[^/]+$/) !== null && req.method === "PATCH") ||
         pathname.match(/^\/api\/items\/[^/]+\/(detail|edit|export|rotate|straighten|repair)$/) !==
           null ||
@@ -949,6 +1385,400 @@ export function createGatewayServer(deps: GatewayDeps): http.Server {
         return;
       }
 
+      if (req.method === "POST" && pathname === "/api/ai/analyze") {
+        const ctx = await requireSession(req, res);
+        if (!ctx) return;
+        if (toSessionResponse(db, ctx.session).role === "viewer") {
+          send(res, 403, apiError("forbidden", "Viewers cannot start analysis"));
+          return;
+        }
+        const body = (await readJson(req)) as Record<string, unknown>;
+        let catalogId = typeof body.catalogId === "string" ? body.catalogId : undefined;
+        if (!catalogId && typeof body.locationId === "string") {
+          catalogId = (
+            db
+              .prepare(`SELECT catalog_id FROM profile_mount WHERE id = ? AND profile_id = ?`)
+              .get(body.locationId, ctx.session.active_profile_id) as
+              | { catalog_id: string }
+              | undefined
+          )?.catalog_id;
+        }
+        if (!catalogId) {
+          catalogId = (
+            db
+              .prepare(`SELECT catalog_id FROM profile_mount WHERE profile_id = ? LIMIT 1`)
+              .get(ctx.session.active_profile_id) as { catalog_id: string } | undefined
+          )?.catalog_id;
+        }
+        const settings = loadProfileSettings(db, ctx.session.active_profile_id);
+        const captionUrl =
+          typeof settings.captionEndpoint === "string" ? settings.captionEndpoint.trim() : "";
+        const captionKey =
+          readSecret(db, dataDir, stringOrNull(settings.captionApiKeyPtr)) ||
+          readSecret(db, dataDir, stringOrNull(settings.remoteLlmApiKeyPtr)) ||
+          undefined;
+        const captionModel =
+          (typeof settings.captionVisionModel === "string" && settings.captionVisionModel.trim()
+            ? settings.captionVisionModel
+            : typeof settings.captionModel === "string"
+              ? settings.captionModel
+              : "") || undefined;
+        const r = await workers.ai("/jobs/analyze", {
+          method: "POST",
+          body: JSON.stringify({
+            ...body,
+            catalogId,
+            profileId: ctx.session.active_profile_id,
+            captionEndpoint: captionUrl
+              ? { url: captionUrl, apiKey: captionKey, model: captionModel }
+              : undefined,
+            faceTier: body.faceTier ?? settings.faceTier,
+            nsfw: body.nsfw ?? settings.nsfwEnabled !== false,
+            nsfwThreshold: body.nsfwThreshold ?? settings.nsfwThreshold,
+            videoFaceMode: body.videoFaceMode ?? settings.videoFaceMode,
+          }),
+        });
+        send(res, r.status, await r.json());
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/api/ai/generate") {
+        const ctx = await requireSession(req, res);
+        if (!ctx) return;
+        const body = (await readJson(req)) as Record<string, unknown>;
+        const settings = loadProfileSettings(db, ctx.session.active_profile_id);
+        const mode = body.mode === "video" ? "video" : "image";
+        const providerRaw =
+          mode === "video"
+            ? String(settings.videoGenProvider || "comfyui")
+            : String(settings.imageGenProvider || "comfyui");
+        const provider =
+          providerRaw === "openai" || providerRaw === "xai" || providerRaw === "comfyui"
+            ? providerRaw
+            : "comfyui";
+        const endpoint =
+          mode === "video"
+            ? String(settings.comfyVideoUrl || "").trim()
+            : String(settings.comfyImageUrl || "").trim();
+        const model =
+          mode === "video"
+            ? String(settings.comfyVideoModel || "").trim() || undefined
+            : String(settings.comfyImageModel || "").trim() || undefined;
+        const checkpoint =
+          mode === "video"
+            ? String(settings.comfyVideoCheckpoint || "").trim() || undefined
+            : String(settings.comfyImageCheckpoint || "").trim() || undefined;
+        const apiKey =
+          (mode === "video"
+            ? readSecret(db, dataDir, stringOrNull(settings.videoGenApiKeyPtr))
+            : readSecret(db, dataDir, stringOrNull(settings.imageGenApiKeyPtr))) ||
+          undefined;
+        const r = await workers.ai("/jobs/generate", {
+          method: "POST",
+          body: JSON.stringify({
+            ...body,
+            mode,
+            profileId: ctx.session.active_profile_id,
+            provider: typeof body.provider === "string" ? body.provider : provider,
+            endpoint: typeof body.endpoint === "string" && body.endpoint ? body.endpoint : endpoint,
+            model: typeof body.model === "string" && body.model ? body.model : model,
+            checkpoint:
+              typeof body.checkpoint === "string" && body.checkpoint ? body.checkpoint : checkpoint,
+            referenceCheckpoint:
+              mode === "video"
+                ? String(settings.comfyVideoReferenceCheckpoint || "").trim() || undefined
+                : undefined,
+            apiKey,
+          }),
+        });
+        send(res, r.status, await r.json());
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/api/ai/generate/save") {
+        const ctx = await requireSession(req, res);
+        if (!ctx) return;
+        send(res, 200, { ok: true, message: "Save via upload into a writable location" });
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/api/assistant/chat") {
+        const ctx = await requireSession(req, res);
+        if (!ctx) return;
+        await handleAssistantChat({ req, res, db, workers, session: ctx.session, dataDir });
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/api/assistant/confirm") {
+        const ctx = await requireSession(req, res);
+        if (!ctx) return;
+        await handleAssistantConfirm({ req, res, db, workers, session: ctx.session });
+        return;
+      }
+
+      if (req.method === "GET" && pathname === "/api/tasks") {
+        const ctx = await requireSession(req, res);
+        if (!ctx) return;
+        const [c, a] = await Promise.all([
+          workers.catalogue("/tasks").catch(() => null),
+          workers.ai("/tasks").catch(() => null),
+        ]);
+        const ct = c ? ((await c.json()) as { tasks?: unknown[] }).tasks || [] : [];
+        const at = a ? ((await a.json()) as { tasks?: unknown[] }).tasks || [] : [];
+        send(res, 200, { tasks: [...ct, ...at] });
+        return;
+      }
+
+      if (req.method === "GET" && pathname === "/api/people") {
+        const ctx = await requireSession(req, res);
+        if (!ctx) return;
+        const r = await workers.catalogue("/people", {
+          method: "POST",
+          body: JSON.stringify({ profileId: ctx.session.active_profile_id, action: "list" }),
+        });
+        send(res, r.status, await r.json());
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/api/people") {
+        const ctx = await requireSession(req, res);
+        if (!ctx) return;
+        const body = (await readJson(req)) as {
+          name?: string;
+          action?: string;
+          id?: string;
+        };
+        const r = await workers.catalogue("/people", {
+          method: "POST",
+          body: JSON.stringify({
+            profileId: ctx.session.active_profile_id,
+            action: body.action || "create",
+            name: body.name,
+            id: body.id,
+          }),
+        });
+        send(res, r.status, await r.json());
+        return;
+      }
+
+      if (req.method === "GET" && pathname === "/api/review/faces") {
+        const ctx = await requireSession(req, res);
+        if (!ctx) return;
+        const filter = url.searchParams.get("filter") || "unassigned";
+        const r = await workers.catalogue(
+          `/review/faces?profileId=${encodeURIComponent(ctx.session.active_profile_id)}&filter=${encodeURIComponent(filter)}`,
+        );
+        send(res, r.status, await r.json().catch(() => ({ faces: [] })));
+        return;
+      }
+
+      if (req.method === "GET" && pathname === "/api/profile/settings") {
+        const ctx = await requireSession(req, res);
+        if (!ctx) return;
+        send(
+          res,
+          200,
+          scrubProfileSettingsForClient(loadProfileSettings(db, ctx.session.active_profile_id)),
+        );
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/api/profile/settings") {
+        const ctx = await requireSession(req, res);
+        if (!ctx) return;
+        const body = (await readJson(req)) as Record<string, unknown>;
+        const row = db
+          .prepare(`SELECT json FROM profile_setting WHERE profile_id = ?`)
+          .get(ctx.session.active_profile_id) as { json: string } | undefined;
+        const merged: Record<string, unknown> = {
+          ...(row ? JSON.parse(row.json) : defaultProfileSettings()),
+          ...body,
+        };
+        applyWriteOnlySecrets(db, dataDir, merged, body);
+        db.prepare(
+          `INSERT INTO profile_setting(profile_id, json) VALUES (?, ?)
+           ON CONFLICT(profile_id) DO UPDATE SET json = excluded.json`,
+        ).run(ctx.session.active_profile_id, JSON.stringify(merged));
+        send(res, 200, { ok: true });
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/api/cache/clear") {
+        const ctx = await requireSession(req, res);
+        if (!ctx) return;
+        const body = (await readJson(req)) as { category?: string; locationId?: string };
+        let catalogId: string | undefined;
+        if (body.locationId) {
+          catalogId = (
+            db
+              .prepare(`SELECT catalog_id FROM profile_mount WHERE id = ? AND profile_id = ?`)
+              .get(body.locationId, ctx.session.active_profile_id) as { catalog_id: string } | undefined
+          )?.catalog_id;
+        }
+        if (!catalogId) {
+          catalogId = (
+            db
+              .prepare(`SELECT catalog_id FROM profile_mount WHERE profile_id = ? LIMIT 1`)
+              .get(ctx.session.active_profile_id) as { catalog_id: string } | undefined
+          )?.catalog_id;
+        }
+        const r = await workers.catalogue("/cache/clear", {
+          method: "POST",
+          body: JSON.stringify({
+            catalogId,
+            category: body.category || "thumbnails",
+          }),
+        });
+        send(res, r.status, await r.json().catch(() => ({ ok: true })));
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/api/diagnostics/bundle") {
+        const ctx = await requireSession(req, res);
+        if (!ctx) return;
+        const out = path.join(dataDir, "diagnostics", `bundle-${Date.now()}.json`);
+        fs.mkdirSync(path.dirname(out), { recursive: true });
+        fs.writeFileSync(
+          out,
+          JSON.stringify(
+            {
+              version: "0.1.0",
+              time: Date.now(),
+              profileId: ctx.session.active_profile_id,
+              settings: "redacted",
+            },
+            null,
+            2,
+          ),
+        );
+        send(res, 200, { path: out });
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/api/catalog/backup") {
+        const ctx = await requireSession(req, res);
+        if (!ctx) return;
+        const out = path.join(dataDir, "backups", `catalogs-${Date.now()}`);
+        fs.mkdirSync(out, { recursive: true });
+        send(res, 200, { path: out });
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/api/geocode") {
+        const ctx = await requireSession(req, res);
+        if (!ctx) return;
+        const body = (await readJson(req)) as { locationId?: string; baseUrl?: string };
+        let catalogId: string | undefined;
+        if (body.locationId) {
+          catalogId = (
+            db
+              .prepare(`SELECT catalog_id FROM profile_mount WHERE id = ? AND profile_id = ?`)
+              .get(body.locationId, ctx.session.active_profile_id) as
+              | { catalog_id: string }
+              | undefined
+          )?.catalog_id;
+        }
+        if (!catalogId) {
+          catalogId = (
+            db
+              .prepare(`SELECT catalog_id FROM profile_mount WHERE profile_id = ? LIMIT 1`)
+              .get(ctx.session.active_profile_id) as { catalog_id: string } | undefined
+          )?.catalog_id;
+        }
+        if (!catalogId) {
+          send(res, 400, apiError("invalid", "No library location to geocode"));
+          return;
+        }
+        const settingsRow = db
+          .prepare(`SELECT json FROM profile_setting WHERE profile_id = ?`)
+          .get(ctx.session.active_profile_id) as { json: string } | undefined;
+        const settings = settingsRow ? (JSON.parse(settingsRow.json) as Record<string, unknown>) : {};
+        const r = await workers.catalogue("/jobs/geocode", {
+          method: "POST",
+          body: JSON.stringify({
+            catalogId,
+            profileId: ctx.session.active_profile_id,
+            baseUrl: body.baseUrl || settings.nominatimBaseUrl,
+          }),
+        });
+        send(res, r.status, await r.json());
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/api/items/embed") {
+        const ctx = await requireSession(req, res);
+        if (!ctx) return;
+        if (toSessionResponse(db, ctx.session).role === "viewer") {
+          send(res, 403, apiError("forbidden", "Viewers cannot embed"));
+          return;
+        }
+        const body = (await readJson(req)) as { fileIds?: string[]; writeGps?: boolean };
+        const r = await workers.catalogue("/items/embed", {
+          method: "POST",
+          body: JSON.stringify({
+            profileId: ctx.session.active_profile_id,
+            fileIds: body.fileIds || [],
+            writeGps: !!body.writeGps,
+          }),
+        });
+        send(res, r.status, await r.json().catch(() => ({ results: [] })));
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/api/locations/backup") {
+        const ctx = await requireSession(req, res);
+        if (!ctx) return;
+        if (toSessionResponse(db, ctx.session).role === "viewer") {
+          send(res, 403, apiError("forbidden", "Viewers cannot add backups"));
+          return;
+        }
+        const body = (await readJson(req)) as { path?: string; label?: string };
+        if (!body.path) {
+          send(res, 400, apiError("invalid", "path required"));
+          return;
+        }
+        const r = await workers.catalogue("/catalogs/ensure-backup", {
+          method: "POST",
+          body: JSON.stringify({
+            path: body.path,
+            label: body.label,
+            profileId: ctx.session.active_profile_id,
+          }),
+        });
+        const data = (await r.json()) as {
+          catalogId?: string;
+          kind?: string;
+          locked?: boolean;
+          reused?: boolean;
+          task?: unknown;
+          error?: { message?: string };
+        };
+        if (!r.ok || !data.catalogId) {
+          send(res, r.status || 400, data);
+          return;
+        }
+        const locationId = newId();
+        const label = body.label || path.basename(body.path);
+        db.prepare(
+          `INSERT INTO profile_mount(id, profile_id, catalog_id, label, label_customized, sort_order, root_path, kind, offline)
+           VALUES (?, ?, ?, ?, 0, ?, ?, 'backup', 0)`,
+        ).run(
+          locationId,
+          ctx.session.active_profile_id,
+          data.catalogId,
+          label,
+          Date.now(),
+          body.path,
+        );
+        send(res, 200, {
+          locationId,
+          kind: data.kind,
+          locked: !!data.locked,
+          task: data.task ?? null,
+        });
+        return;
+      }
+
       // SPA static assets when client is built
       if (req.method === "GET" && !pathname.startsWith("/api") && !pathname.startsWith("/internal")) {
         const rel = pathname === "/" ? "/index.html" : pathname;
@@ -985,9 +1815,164 @@ export function createGatewayServer(deps: GatewayDeps): http.Server {
       send(res, 404, apiError("not_found", `No route ${pathname}`));
     } catch (e) {
       console.error(e);
+      if (res.headersSent) {
+        res.destroy();
+        return;
+      }
       send(res, 500, apiError("invalid", e instanceof Error ? e.message : "error"));
     }
   });
+  server.keepAliveTimeout = 65_000;
+  server.headersTimeout = 70_000;
+  return server;
+}
+
+type MountRow = {
+  id: string;
+  profile_id: string;
+  catalog_id: string;
+  label: string;
+  label_customized: number;
+  sort_order: number;
+  parent_mount_id: string | null;
+  root_path: string;
+  kind: string;
+  offline: number;
+};
+
+function isUniqueConstraintError(e: unknown): boolean {
+  return (
+    typeof e === "object" &&
+    e !== null &&
+    "code" in e &&
+    (e as { code?: string }).code === "SQLITE_CONSTRAINT_UNIQUE"
+  );
+}
+
+async function reconcileMountRefcounts(db: DeploymentDb, workers: WorkerClient): Promise<void> {
+  const rows = db
+    .prepare(`SELECT catalog_id AS catalogId, COUNT(*) AS mountCount FROM profile_mount GROUP BY catalog_id`)
+    .all() as Array<{ catalogId: string; mountCount: number }>;
+  await workers.catalogue("/catalogs/reconcile-mount-counts", {
+    method: "POST",
+    body: JSON.stringify({ counts: rows }),
+  });
+}
+
+async function collapseDuplicateMounts(
+  db: DeploymentDb,
+  workers: WorkerClient,
+  profileId: string,
+): Promise<void> {
+  const groups = db
+    .prepare(
+      `SELECT catalog_id FROM profile_mount
+       WHERE profile_id = ? GROUP BY catalog_id HAVING COUNT(*) > 1`,
+    )
+    .all(profileId) as { catalog_id: string }[];
+  for (const group of groups) {
+    const rows = db
+      .prepare(
+        `SELECT id FROM profile_mount
+         WHERE profile_id = ? AND catalog_id = ? ORDER BY sort_order, rowid`,
+      )
+      .all(profileId, group.catalog_id) as { id: string }[];
+    const del = db.prepare(`DELETE FROM profile_mount WHERE id = ?`);
+    for (const extra of rows.slice(1)) del.run(extra.id);
+  }
+  const remaining = db
+    .prepare(
+      `SELECT COUNT(*) AS c FROM (
+         SELECT 1 FROM profile_mount GROUP BY profile_id, catalog_id HAVING COUNT(*) > 1
+       ) AS duplicate_groups`,
+    )
+    .get() as { c: number };
+  if (remaining.c === 0) {
+    db.exec(
+      `CREATE UNIQUE INDEX IF NOT EXISTS profile_mount_one_catalog ON profile_mount(profile_id, catalog_id)`,
+    );
+  }
+  // Always resync catalogue refcounts — duplicate collapse alone missed inflated singles.
+  await reconcileMountRefcounts(db, workers);
+}
+
+async function mountNestedBackups(
+  db: DeploymentDb,
+  workers: WorkerClient,
+  profileId: string,
+  parentMountId: string,
+  folderPath: string,
+): Promise<string[]> {
+  const r = await workers.catalogue("/catalogs/nested-backups", {
+    method: "POST",
+    body: JSON.stringify({ folderPath }),
+  });
+  if (!r.ok) return [];
+  const data = (await r.json()) as {
+    nested?: Array<{ path: string; kind: string; locked: boolean; label: string }>;
+  };
+  const created: string[] = [];
+  for (const hit of data.nested || []) {
+    const ensure = await workers.catalogue("/catalogs/ensure-backup", {
+      method: "POST",
+      body: JSON.stringify({ path: hit.path, profileId }),
+    });
+    if (!ensure.ok) continue;
+    const ensured = (await ensure.json()) as { catalogId?: string };
+    if (!ensured.catalogId) continue;
+    const existing = db
+      .prepare(`SELECT id FROM profile_mount WHERE profile_id = ? AND catalog_id = ?`)
+      .get(profileId, ensured.catalogId) as { id: string } | undefined;
+    if (existing) continue;
+    const childId = newId();
+    try {
+      db.prepare(
+        `INSERT INTO profile_mount(id, profile_id, catalog_id, label, label_customized, sort_order, parent_mount_id, root_path, kind, offline)
+         VALUES (?, ?, ?, ?, 0, ?, ?, ?, 'backup', 0)`,
+      ).run(
+        childId,
+        profileId,
+        ensured.catalogId,
+        hit.label || path.basename(hit.path),
+        Date.now(),
+        parentMountId,
+        hit.path,
+      );
+    } catch (e) {
+      // Concurrent add/rescan already created this mount — do not bump refcount.
+      if (isUniqueConstraintError(e)) continue;
+      throw e;
+    }
+    await workers.catalogue("/catalogs/mount-count", {
+      method: "POST",
+      body: JSON.stringify({ catalogId: ensured.catalogId, delta: 1 }),
+    });
+    // Index media from the newly mounted backup (unlocked / non-media kinds still safe)
+    void workers.catalogue(`/catalogs/${ensured.catalogId}/rescan`, {
+      method: "POST",
+      body: JSON.stringify({ profileId }),
+    });
+    created.push(childId);
+  }
+  return created;
+}
+
+function restoreMount(db: DeploymentDb, mount: MountRow): void {
+  db.prepare(
+    `INSERT INTO profile_mount(id, profile_id, catalog_id, label, label_customized, sort_order, parent_mount_id, root_path, kind, offline)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    mount.id,
+    mount.profile_id,
+    mount.catalog_id,
+    mount.label,
+    mount.label_customized,
+    mount.sort_order,
+    mount.parent_mount_id,
+    mount.root_path,
+    mount.kind,
+    mount.offline,
+  );
 }
 
 function rangeHeaders(req: http.IncomingMessage): Record<string, string> {

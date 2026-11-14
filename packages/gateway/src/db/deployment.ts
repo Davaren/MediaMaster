@@ -21,8 +21,17 @@ export function openDeploymentDb(dataDir: string): DeploymentDb {
   fs.mkdirSync(dataDir, { recursive: true });
   const db = new Database(path.join(dataDir, "deployment.sqlite"));
   db.exec(DEPLOYMENT_SCHEMA);
+  ensureColumn(db, "oauth_transaction", "return_origin", "TEXT");
+  ensureColumn(db, "profile_mount", "parent_mount_id", "TEXT");
   seedDefaults(db);
   return db;
+}
+
+function ensureColumn(db: DeploymentDb, table: string, column: string, decl: string): void {
+  const cols = db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
+  if (!cols.some((c) => c.name === column)) {
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${decl}`);
+  }
 }
 
 function seedDefaults(db: DeploymentDb): void {
@@ -66,6 +75,58 @@ export function defaultProfileSettings() {
     recentlyDeletedRetentionDays: 30,
     uploadDuplicatePolicy: "skip",
     viewMode: "grid",
+    hammingThreshold: 8,
+    faceTier: "essential" as "essential" | "enhanced" | "cloud",
+    cloudFaceProvider: "aws-rekognition",
+    nsfwEnabled: true,
+    nsfwThreshold: 0.7,
+    videoFaceMode: "poster" as "off" | "poster" | "multi-sample",
+    minSceneTagConfidence: 0.25,
+    likenessPreset: "balanced",
+    likenessPresets: [] as string[],
+    autoAssignFaces: false,
+    autoAnalyzeOnScan: false,
+    captionEndpoint: "",
+    captionModel: "",
+    captionVisionModel: "",
+    captionPrompt: "",
+    /** openai | ollama | none — OpenAI-compatible caption / vision endpoint */
+    captionProvider: "openai",
+    /** comfyui | openai | xai */
+    imageGenProvider: "comfyui" as "comfyui" | "openai" | "xai",
+    /** comfyui | openai | xai */
+    videoGenProvider: "comfyui" as "comfyui" | "openai" | "xai",
+    assistantEnabled: true,
+    assistantConfirmDestructive: true,
+    assistantSearch: true,
+    assistantChat: true,
+    assistantImage: true,
+    assistantVideo: true,
+    assistantAutoSpeak: false,
+    assistantToolQuery: true,
+    assistantToolDescribe: true,
+    assistantToolList: true,
+    assistantToolGenerate: true,
+    assistantToolAction: true,
+    assistantChatUrl: "",
+    assistantChatModel: "",
+    assistantVisionModel: "",
+    agentPrompt: "",
+    comfyImageUrl: "",
+    comfyImageModel: "",
+    comfyImageCheckpoint: "",
+    comfyVideoUrl: "",
+    comfyVideoModel: "",
+    comfyVideoCheckpoint: "",
+    comfyVideoReferenceCheckpoint: "",
+    comfyVideoClip: "",
+    comfyVideoVae: "",
+    awsRegion: "us-east-1",
+    azureFaceEndpoint: "",
+    placesNominatimUrl: "https://nominatim.openstreetmap.org",
+    placesGeocodingEnabled: true,
+    mobileAutoUpload: false,
+    mobileAutoUploadUnmeteredOnly: true,
   };
 }
 

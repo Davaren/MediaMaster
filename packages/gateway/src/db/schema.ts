@@ -41,7 +41,13 @@ CREATE TABLE IF NOT EXISTS oauth_transaction (
   verifier TEXT NOT NULL,
   provider TEXT NOT NULL,
   expiry INTEGER NOT NULL,
-  client_kind TEXT NOT NULL DEFAULT 'browser'
+  client_kind TEXT NOT NULL DEFAULT 'browser',
+  return_origin TEXT
+);
+CREATE TABLE IF NOT EXISTS auth_bridge (
+  ticket TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL,
+  expiry INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS deployment_setting (
   key TEXT PRIMARY KEY,
@@ -74,6 +80,11 @@ CREATE TABLE IF NOT EXISTS profile_setting (
   json TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS secret_store (
+  id TEXT PRIMARY KEY,
+  ciphertext TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS known_password (
   id TEXT PRIMARY KEY,
   ciphertext TEXT NOT NULL,
   created_at INTEGER NOT NULL

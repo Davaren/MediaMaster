@@ -7,6 +7,7 @@ Production dependencies used by MediaMaster and their SPDX licenses (verified at
 | better-sqlite3 | MIT |
 | chokidar | MIT |
 | exifr | MIT |
+| ffmpeg-static | GPL-3.0-or-later (bundled ffmpeg, video poster frames) |
 | sharp | Apache-2.0 |
 | react | MIT |
 | react-dom | MIT |

@@ -1,6 +1,6 @@
 import http from "node:http";
 import { apiError } from "@mediamaster/shared";
-import type { AiQueue } from "./queue.js";
+import type { AiQueue, AnalyzeOptions, GenerateOptions } from "./queue.js";
 
 function readJson(req: http.IncomingMessage): Promise<unknown> {
   return new Promise((resolve, reject) => {
@@ -28,7 +28,7 @@ function send(res: http.ServerResponse, status: number, body: unknown): void {
 }
 
 export function createAiServer(queue: AiQueue, token: string): http.Server {
-  return http.createServer(async (req, res) => {
+  const server = http.createServer(async (req, res) => {
     try {
       if (req.headers["x-internal-token"] !== token) {
         send(res, 401, apiError("forbidden", "Invalid internal token"));
@@ -49,6 +49,98 @@ export function createAiServer(queue: AiQueue, token: string): http.Server {
         }
         const task = queue.startFixture(body.profileId, body.durationMs ?? 30_000);
         send(res, 200, { task });
+        return;
+      }
+
+      if (req.method === "POST" && url.pathname === "/jobs/analyze") {
+        const body = (await readJson(req)) as AnalyzeOptions;
+        if (!body.profileId) {
+          send(res, 400, apiError("invalid", "profileId required"));
+          return;
+        }
+        send(res, 200, { task: queue.startAnalyze(body) });
+        return;
+      }
+
+      if (req.method === "POST" && url.pathname === "/jobs/reembed") {
+        const body = (await readJson(req)) as { profileId?: string };
+        if (!body.profileId) {
+          send(res, 400, apiError("invalid", "profileId required"));
+          return;
+        }
+        send(res, 200, { task: queue.startReembed(body.profileId) });
+        return;
+      }
+
+      if (req.method === "POST" && url.pathname === "/jobs/cluster") {
+        const body = (await readJson(req)) as {
+          profileId?: string;
+          preset?: "strict" | "balanced" | "lenient" | "custom";
+        };
+        if (!body.profileId) {
+          send(res, 400, apiError("invalid", "profileId required"));
+          return;
+        }
+        send(res, 200, { task: queue.startCluster(body.profileId, body.preset) });
+        return;
+      }
+
+      if (req.method === "POST" && url.pathname === "/jobs/auto-assign") {
+        const body = (await readJson(req)) as { profileId?: string; previewOnly?: boolean };
+        if (!body.profileId) {
+          send(res, 400, apiError("invalid", "profileId required"));
+          return;
+        }
+        send(res, 200, { task: queue.startAutoAssign(body.profileId, !!body.previewOnly) });
+        return;
+      }
+
+      if (req.method === "POST" && url.pathname === "/jobs/generate") {
+        const body = (await readJson(req)) as GenerateOptions;
+        if (!body.profileId || !body.prompt || !body.mode) {
+          send(res, 400, apiError("invalid", "profileId, mode, prompt required"));
+          return;
+        }
+        send(res, 200, { task: queue.startGenerate(body) });
+        return;
+      }
+
+      if (req.method === "POST" && url.pathname === "/assistant/chat") {
+        const body = (await readJson(req)) as {
+          profileId?: string;
+          message?: string;
+          capabilities?: import("@mediamaster/shared").AssistantCapabilities;
+          chatEndpoint?: { url?: string; model?: string; apiKey?: string; systemPrompt?: string };
+          selectedIds?: string[];
+        };
+        if (!body.profileId || !body.message) {
+          send(res, 400, apiError("invalid", "profileId and message required"));
+          return;
+        }
+        send(
+          res,
+          200,
+          await queue.assistantChat(body.profileId, body.message, {
+            capabilities: body.capabilities,
+            chatEndpoint: body.chatEndpoint,
+            selectedIds: body.selectedIds,
+          }),
+        );
+        return;
+      }
+
+      if (req.method === "POST" && url.pathname === "/assistant/confirm") {
+        const body = (await readJson(req)) as { id?: string };
+        if (!body.id) {
+          send(res, 400, apiError("invalid", "id required"));
+          return;
+        }
+        send(res, 200, queue.confirmAction(body.id));
+        return;
+      }
+
+      if (req.method === "GET" && url.pathname === "/likeness-presets") {
+        send(res, 200, { presets: queue.likenessPresets() });
         return;
       }
 
@@ -73,4 +165,7 @@ export function createAiServer(queue: AiQueue, token: string): http.Server {
       send(res, 500, apiError("invalid", e instanceof Error ? e.message : "error"));
     }
   });
+  server.keepAliveTimeout = 65_000;
+  server.headersTimeout = 70_000;
+  return server;
 }

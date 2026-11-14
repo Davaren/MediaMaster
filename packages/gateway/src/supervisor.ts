@@ -115,6 +115,8 @@ export class Supervisor {
       MEDIAMASTER_INTERNAL_TOKEN: this.state.token,
       MEDIAMASTER_CATALOGUE_PORT: String(this.catalogue.port),
       MEDIAMASTER_AI_PORT: String(this.ai.port),
+      MEDIAMASTER_CATALOGUE_URL: `http://127.0.0.1:${this.catalogue.port}`,
+      MEDIAMASTER_MODELS_DIR: path.join(this.dataDir, "models"),
       MEDIAMASTER_GATEWAY_EVENT_URL: `http://127.0.0.1:${this.gatewayPort}/internal/events`,
     };
     if (slot.name === "catalogue") this.state.catalogue = "starting";

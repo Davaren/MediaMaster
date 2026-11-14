@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import { ensureDataLayout, defaultDataDir } from "./paths.js";
 import { CatalogService } from "./service.js";
 import { createCatalogueServer } from "./http.js";
@@ -27,6 +29,8 @@ service.onEvent = (event) => {
   }).catch(() => undefined);
 };
 
+service.resumePendingEnrichment();
+
 const server = createCatalogueServer(service, token);
 server.listen(port, "127.0.0.1", () => {
   console.log(`[catalogue] listening on 127.0.0.1:${port} pid=${process.pid}`);
@@ -41,3 +45,22 @@ function shutdown() {
 
 process.on("SIGINT", shutdown);
 process.on("SIGTERM", shutdown);
+
+function noteFatal(kind: string, err: unknown): void {
+  const line = `[catalogue] ${kind}: ${err instanceof Error ? err.stack || err.message : String(err)}\n`;
+  console.error(line);
+  try {
+    fs.appendFileSync(path.join(dataDir, "diagnostics", "catalogue-crash.log"), line);
+  } catch {
+    /* ignore */
+  }
+}
+
+process.on("uncaughtException", (err) => {
+  noteFatal("uncaughtException", err);
+  process.exit(1);
+});
+process.on("unhandledRejection", (err) => {
+  noteFatal("unhandledRejection", err);
+  process.exit(1);
+});

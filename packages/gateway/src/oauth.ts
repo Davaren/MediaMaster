@@ -80,12 +80,63 @@ function pkce(): { verifier: string; challenge: string } {
   return { verifier, challenge };
 }
 
+/** Origin the browser should land on after Google returns to the gateway callback. */
+export function safeReturnOrigin(raw: string | undefined, publicBase: string): string | null {
+  if (!raw) return null;
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return null;
+  }
+  if (url.username || url.password) return null;
+  if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+  const host = url.hostname.replace(/^\[|\]$/g, "");
+  const loopback = host === "localhost" || host === "127.0.0.1" || host === "::1";
+  let base: URL;
+  try {
+    base = new URL(publicBase);
+  } catch {
+    return loopback ? url.origin : null;
+  }
+  if (!loopback && url.origin !== base.origin) return null;
+  return url.origin;
+}
+
+export function peekReturnOrigin(db: DeploymentDb, state: string): string | null {
+  const row = db
+    .prepare(`SELECT return_origin FROM oauth_transaction WHERE state = ?`)
+    .get(state) as { return_origin: string | null } | undefined;
+  return row?.return_origin || null;
+}
+
+export function issueAuthBridge(db: DeploymentDb, sessionId: string): string {
+  const ticket = newId();
+  db.prepare(`INSERT INTO auth_bridge(ticket, session_id, expiry) VALUES (?, ?, ?)`).run(
+    ticket,
+    sessionId,
+    Date.now() + 2 * 60 * 1000,
+  );
+  return ticket;
+}
+
+export function consumeAuthBridge(db: DeploymentDb, ticket: string): string | null {
+  const row = db
+    .prepare(`SELECT session_id, expiry FROM auth_bridge WHERE ticket = ?`)
+    .get(ticket) as { session_id: string; expiry: number } | undefined;
+  if (!row) return null;
+  db.prepare(`DELETE FROM auth_bridge WHERE ticket = ?`).run(ticket);
+  if (row.expiry < Date.now()) return null;
+  return row.session_id;
+}
+
 export function startAuth(
   db: DeploymentDb,
   dataDir: string,
   provider: AuthProviderId,
   clientKind: string,
   publicBase: string,
+  returnOrigin?: string | null,
 ): { authorizeUrl: string } {
   const row = db
     .prepare(
@@ -112,8 +163,8 @@ export function startAuth(
   const { verifier, challenge } = pkce();
   const state = newId();
   db.prepare(
-    `INSERT INTO oauth_transaction(state, verifier, provider, expiry, client_kind) VALUES (?, ?, ?, ?, ?)`,
-  ).run(state, verifier, provider, Date.now() + 10 * 60 * 1000, clientKind);
+    `INSERT INTO oauth_transaction(state, verifier, provider, expiry, client_kind, return_origin) VALUES (?, ?, ?, ?, ?, ?)`,
+  ).run(state, verifier, provider, Date.now() + 10 * 60 * 1000, clientKind, returnOrigin || null);
 
   const redirectUri = row.redirect_uri || `${publicBase}/api/auth/callback`;
   const url = new URL(authorizeEndpoint(provider, row.azure_tenant));

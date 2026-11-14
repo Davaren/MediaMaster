@@ -25,6 +25,9 @@ export function watchMount(
   watcher.on("add", schedule);
   watcher.on("change", schedule);
   watcher.on("unlink", schedule);
+  watcher.on("error", (err) => {
+    console.error(`[watch] ${catalogId}`, err);
+  });
   watchers.set(catalogId, watcher);
 }
 

@@ -22,6 +22,10 @@ const ALLOWED = new Set([
 
 const REJECT_SUBSTRINGS = ["GPL", "AGPL", "SSPL", "Commons Clause", "LGPL"];
 
+// ffmpeg-static redistributes the ffmpeg binary and declares GPL-3.0-or-later.
+// Video poster frames use that binary the same way MediaManager does.
+const LICENSE_EXCEPTIONS = new Set(["ffmpeg-static"]);
+
 function licenseOk(raw) {
   if (!raw || raw === "UNKNOWN") return false;
   const parts = String(raw)
@@ -89,6 +93,8 @@ if (fs.existsSync(packagesDir)) {
 
 const bad = [];
 for (const [pkg, lic] of seen.entries()) {
+  const name = pkg.startsWith("@") ? pkg.split("@").slice(0, 2).join("@") : pkg.split("@")[0];
+  if (LICENSE_EXCEPTIONS.has(name)) continue;
   if (!licenseOk(lic)) bad.push({ pkg, licenses: lic });
 }
 

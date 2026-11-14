@@ -5,6 +5,8 @@ export type OverlayPatch = {
   notes?: string | null;
   rating?: number | null;
   dateOverride?: number | null;
+  /** Shift effective capture date by this many milliseconds (batch). */
+  dateShiftMs?: number;
   gpsLat?: number | null;
   gpsLon?: number | null;
   gpsCleared?: boolean;
@@ -78,6 +80,15 @@ export function batchOverlay(
   overlay: CatalogDb,
   fileIds: string[],
   patch: OverlayPatch,
+  resolveBaseDate?: (fileId: string) => number | null,
 ): void {
+  const { dateShiftMs, ...rest } = patch;
+  if (dateShiftMs != null && resolveBaseDate) {
+    for (const id of fileIds) {
+      const base = resolveBaseDate(id) ?? Date.now();
+      patchOverlay(overlay, id, { ...rest, dateOverride: base + dateShiftMs });
+    }
+    return;
+  }
   for (const id of fileIds) patchOverlay(overlay, id, patch);
 }

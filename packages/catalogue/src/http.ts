@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import http from "node:http";
-import { apiError } from "@mediamaster/shared";
+import { apiError, needsPlaybackTranscode } from "@mediamaster/shared";
+import { openPlayableVideo } from "./playback.js";
 import type { CatalogService } from "./service.js";
 
 function readJson(req: http.IncomingMessage): Promise<unknown> {
@@ -32,7 +33,7 @@ export function createCatalogueServer(
   service: CatalogService,
   token: string,
 ): http.Server {
-  return http.createServer(async (req, res) => {
+  const server = http.createServer(async (req, res) => {
     try {
       const auth = req.headers["x-internal-token"];
       if (auth !== token) {
@@ -59,6 +60,58 @@ export function createCatalogueServer(
         return;
       }
 
+      if (req.method === "POST" && pathname === "/catalogs/ensure-backup") {
+        const body = (await readJson(req)) as { path?: string; profileId?: string };
+        if (!body.path) {
+          send(res, 400, apiError("invalid", "path required"));
+          return;
+        }
+        try {
+          const result = service.ensureBackup(body.path);
+          let task = null;
+          if (result.indexesLibraryMedia && !result.locked) {
+            task = await service.rescan(result.catalogId, body.profileId || "");
+          }
+          send(res, 200, { ...result, task });
+        } catch (e) {
+          send(res, 400, apiError("invalid", e instanceof Error ? e.message : "backup failed"));
+        }
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/people") {
+        const body = (await readJson(req)) as {
+          profileId?: string;
+          action?: string;
+          name?: string;
+          id?: string;
+        };
+        if (!body.profileId) {
+          send(res, 400, apiError("invalid", "profileId required"));
+          return;
+        }
+        if (body.action === "list") {
+          send(res, 200, { people: service.listPeople(body.profileId) });
+          return;
+        }
+        if (body.action === "create") {
+          send(res, 200, { person: service.createPerson(body.profileId, body.name || "Person") });
+          return;
+        }
+        if (body.action === "rename" && body.id && body.name) {
+          service.renamePerson(body.profileId, body.id, body.name);
+          send(res, 200, { ok: true });
+          return;
+        }
+        if (body.action === "delete" && body.id) {
+          service.deletePerson(body.profileId, body.id);
+          send(res, 200, { ok: true });
+          return;
+        }
+        send(res, 400, apiError("invalid", "unknown people action"));
+        return;
+      }
+
       if (req.method === "POST" && pathname === "/catalogs/mount-count") {
         const body = (await readJson(req)) as { catalogId?: string; delta?: number };
         if (!body.catalogId || typeof body.delta !== "number") {
@@ -67,6 +120,23 @@ export function createCatalogueServer(
         }
         const mountCount = service.bumpMountCount(body.catalogId, body.delta);
         send(res, 200, { mountCount });
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/catalogs/reconcile-mount-counts") {
+        const body = (await readJson(req)) as {
+          counts?: Array<{ catalogId?: string; mountCount?: number }>;
+        };
+        if (!Array.isArray(body.counts)) {
+          send(res, 400, apiError("invalid", "counts array required"));
+          return;
+        }
+        const result = service.reconcileMountCounts(
+          body.counts
+            .filter((c) => c.catalogId && typeof c.mountCount === "number")
+            .map((c) => ({ catalogId: c.catalogId!, mountCount: c.mountCount! })),
+        );
+        send(res, 200, result);
         return;
       }
 
@@ -169,6 +239,57 @@ export function createCatalogueServer(
           send(res, 404, apiError("not_found", "Media not found"));
           return;
         }
+        let cacheControl: string | undefined;
+        if (
+          (variant === "original" || variant === "edited") &&
+          needsPlaybackTranscode(media.path)
+        ) {
+          req.socket?.setTimeout(0);
+          let closed = false;
+          const onClose = () => {
+            closed = true;
+          };
+          req.on("close", onClose);
+          try {
+            const opened = openPlayableVideo({
+              dataDir: service.dataDir,
+              catalogId,
+              fileId,
+              sourcePath: media.path,
+            });
+            if (opened.kind === "stream") {
+              req.off("close", onClose);
+              res.writeHead(200, {
+                "Content-Type": "video/mp4",
+                "Cache-Control": "no-store",
+              });
+              opened.done.catch((err: unknown) => {
+                console.error(
+                  "[playback] transcode failed:",
+                  err instanceof Error ? err.message : err,
+                );
+              });
+              opened.stream.on("error", () => {
+                if (!res.writableEnded) res.destroy();
+              });
+              res.on("close", () => {
+                opened.stream.unpipe(res);
+                if (!opened.stream.destroyed) opened.stream.destroy();
+              });
+              opened.stream.pipe(res);
+              return;
+            }
+            const filePath = opened.kind === "file" ? opened.path : await opened.done;
+            req.off("close", onClose);
+            if (closed || res.writableEnded) return;
+            media = { path: filePath, contentType: "video/mp4" };
+            cacheControl = "no-store";
+          } catch (err) {
+            req.off("close", onClose);
+            if (closed || res.headersSent) return;
+            throw err;
+          }
+        }
         const st = fs.statSync(media.path);
         const range = req.headers.range;
         if (range) {
@@ -181,6 +302,7 @@ export function createCatalogueServer(
               "Accept-Ranges": "bytes",
               "Content-Length": end - start + 1,
               "Content-Type": media.contentType,
+              ...(cacheControl ? { "Cache-Control": cacheControl } : {}),
             });
             fs.createReadStream(media.path, { start, end }).pipe(res);
             return;
@@ -190,6 +312,7 @@ export function createCatalogueServer(
           "Content-Type": media.contentType,
           "Content-Length": st.size,
           "Accept-Ranges": "bytes",
+          ...(cacheControl ? { "Cache-Control": cacheControl } : {}),
         });
         fs.createReadStream(media.path).pipe(res);
         return;
@@ -562,9 +685,231 @@ export function createCatalogueServer(
         send(res, 200, await service.repairFile(body.profileId!, body.catalogId!, fileId));
         return;
       }
+      if (req.method === "POST" && pathname === "/cache/clear") {
+        const body = (await readJson(req)) as { catalogId?: string; category?: string };
+        if (!body.catalogId) {
+          send(res, 400, apiError("invalid", "catalogId required"));
+          return;
+        }
+        service.clearCatalogCache(body.catalogId, body.category || "thumbnails");
+        send(res, 200, { ok: true });
+        return;
+      }
+
+      if (req.method === "GET" && pathname === "/tasks") {
+        send(res, 200, { tasks: service.listTasks() });
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/organize/empty-folders") {
+        const body = (await readJson(req)) as {
+          catalogId?: string;
+          action?: "list" | "remove";
+          paths?: string[];
+        };
+        if (!body.catalogId) {
+          send(res, 400, apiError("invalid", "catalogId required"));
+          return;
+        }
+        if (body.action === "remove") {
+          send(res, 200, service.removeEmptyFolders(body.catalogId, body.paths));
+        } else {
+          send(res, 200, { folders: service.listEmptyFolders(body.catalogId) });
+        }
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/jobs/repair-scan") {
+        const body = (await readJson(req)) as { catalogId?: string; profileId?: string };
+        if (!body.catalogId || !body.profileId) {
+          send(res, 400, apiError("invalid", "catalogId and profileId required"));
+          return;
+        }
+        send(res, 200, { task: service.startRepairScan(body.catalogId, body.profileId) });
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/jobs/straighten") {
+        const body = (await readJson(req)) as {
+          catalogId?: string;
+          profileId?: string;
+          degrees?: number;
+          fileIds?: string[];
+        };
+        if (!body.catalogId || !body.profileId || !body.fileIds?.length) {
+          send(res, 400, apiError("invalid", "catalogId, profileId, fileIds required"));
+          return;
+        }
+        send(res, 200, {
+          task: service.startStraightenJob(
+            body.catalogId,
+            body.profileId,
+            body.degrees || 0,
+            body.fileIds,
+          ),
+        });
+        return;
+      }
+
+      if (req.method === "GET" && pathname.match(/^\/people\/[^/]+\/character-sheets$/)) {
+        const personId = pathname.split("/")[2];
+        const profileId = url.searchParams.get("profileId") || "";
+        if (!profileId) {
+          send(res, 400, apiError("invalid", "profileId required"));
+          return;
+        }
+        send(res, 200, { sheets: service.getCharacterSheets(profileId, personId) });
+        return;
+      }
+
+      if (req.method === "POST" && pathname.match(/^\/people\/[^/]+\/character-sheets$/)) {
+        const personId = pathname.split("/")[2];
+        const body = (await readJson(req)) as {
+          profileId?: string;
+          catalogId?: string;
+          action?: string;
+          label?: string;
+          era?: string | null;
+          sheetId?: string;
+          patch?: never;
+        };
+        if (!body.profileId) {
+          send(res, 400, apiError("invalid", "profileId required"));
+          return;
+        }
+        if (body.action === "create") {
+          send(res, 200, {
+            sheet: service.addCharacterSheet(body.profileId, personId, body.label || "Sheet", body.era),
+          });
+          return;
+        }
+        if (body.action === "patch" && body.sheetId && body.patch) {
+          send(res, 200, { sheet: service.patchCharacterSheet(body.profileId, body.sheetId, body.patch) });
+          return;
+        }
+        if (body.action === "auto-build" && body.sheetId && body.catalogId) {
+          send(res, 200, {
+            sheet: await service.buildCharacterSheetSlots(
+              body.profileId,
+              body.catalogId,
+              personId,
+              body.sheetId,
+            ),
+          });
+          return;
+        }
+        if (body.action === "export" && body.sheetId && body.catalogId) {
+          send(res, 200, await service.exportCharacterSheet(body.profileId, body.catalogId, body.sheetId));
+          return;
+        }
+        send(res, 400, apiError("invalid", "unknown character sheet action"));
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/items/embed") {
+        const body = (await readJson(req)) as {
+          profileId?: string;
+          fileIds?: string[];
+          writeGps?: boolean;
+        };
+        if (!body.profileId) {
+          send(res, 400, apiError("invalid", "profileId required"));
+          return;
+        }
+        send(
+          res,
+          200,
+          {
+            results: await service.embedItems(
+              body.profileId,
+              body.fileIds || [],
+              !!body.writeGps,
+            ),
+          },
+        );
+        return;
+      }
+
+      if (req.method === "GET" && pathname === "/review/faces") {
+        const url = new URL(req.url || "/", "http://127.0.0.1");
+        const profileId = url.searchParams.get("profileId") || "";
+        const filter = url.searchParams.get("filter") || "unassigned";
+        if (!profileId) {
+          send(res, 400, apiError("invalid", "profileId required"));
+          return;
+        }
+        send(res, 200, { faces: service.listReviewFaces(profileId, filter) });
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/faces/ingest") {
+        const body = (await readJson(req)) as {
+          catalogId?: string;
+          profileId?: string;
+          faces?: Array<{
+            id?: string;
+            fileId: string;
+            x: number;
+            y: number;
+            w: number;
+            h: number;
+            tier?: string;
+          }>;
+        };
+        if (!body.catalogId || !body.profileId) {
+          send(res, 400, apiError("invalid", "catalogId and profileId required"));
+          return;
+        }
+        send(res, 200, {
+          count: service.ingestFaceDetections(
+            body.catalogId,
+            body.profileId,
+            body.faces || [],
+          ),
+        });
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/jobs/geocode") {
+        const body = (await readJson(req)) as {
+          catalogId?: string;
+          profileId?: string;
+          baseUrl?: string;
+        };
+        if (!body.catalogId || !body.profileId) {
+          send(res, 400, apiError("invalid", "catalogId and profileId required"));
+          return;
+        }
+        send(res, 200, {
+          task: service.startGeocodeJob(body.catalogId, body.profileId, body.baseUrl),
+        });
+        return;
+      }
+
       if (req.method === "POST" && pathname === "/duplicates/scan") {
+        const body = (await readJson(req)) as {
+          catalogId?: string;
+          similar?: boolean;
+          threshold?: number;
+          keepMode?: "largest" | "oldest" | "newest";
+        };
+        send(
+          res,
+          200,
+          {
+            groups: service.scanDuplicates(body.catalogId!, {
+              similar: body.similar,
+              threshold: body.threshold,
+              keepMode: body.keepMode,
+            }),
+          },
+        );
+        return;
+      }
+      if (req.method === "POST" && pathname.match(/^\/items\/[^/]+\/similar$/)) {
+        const fileId = pathname.split("/")[2];
         const body = (await readJson(req)) as { catalogId?: string };
-        send(res, 200, { groups: service.scanDuplicates(body.catalogId!) });
+        send(res, 200, { fileIds: service.similarTo(body.catalogId!, fileId) });
         return;
       }
       if (req.method === "POST" && pathname === "/organize/plan") {
@@ -579,6 +924,149 @@ export function createCatalogueServer(
           plan?: never;
         };
         send(res, 200, service.organizeApply(body.profileId!, body.catalogId!, body.plan!));
+        return;
+      }
+      if (req.method === "POST" && pathname === "/organize/send-copy/plan") {
+        const body = (await readJson(req)) as {
+          profileId?: string;
+          mounts?: Array<{ catalogId: string; rootPath: string; kind: string }>;
+          fileIds?: string[];
+          destCatalogId?: string;
+          destRelative?: string;
+          mode?: "move" | "copy";
+        };
+        if (!body.mounts || !body.destCatalogId || !body.destRelative || !body.fileIds) {
+          send(res, 400, apiError("invalid", "mounts, destCatalogId, destRelative, fileIds required"));
+          return;
+        }
+        send(
+          res,
+          200,
+          {
+            plan: service.sendCopyPlanForMounts({
+              mounts: body.mounts,
+              fileIds: body.fileIds,
+              destCatalogId: body.destCatalogId,
+              destRelative: body.destRelative,
+              mode: body.mode || "copy",
+            }),
+          },
+        );
+        return;
+      }
+      if (req.method === "POST" && pathname === "/organize/send-copy/apply") {
+        const body = (await readJson(req)) as {
+          profileId?: string;
+          destCatalogId?: string;
+          plan?: never;
+        };
+        if (!body.profileId || !body.destCatalogId || !body.plan) {
+          send(res, 400, apiError("invalid", "profileId, destCatalogId, plan required"));
+          return;
+        }
+        send(res, 200, service.sendCopyApply(body.profileId, body.destCatalogId, body.plan));
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/catalogs/nested-backups") {
+        const body = (await readJson(req)) as { folderPath?: string };
+        if (!body.folderPath) {
+          send(res, 400, apiError("invalid", "folderPath required"));
+          return;
+        }
+        send(res, 200, { nested: await service.nestedBackups(body.folderPath) });
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/catalogs/detect-backup") {
+        const body = (await readJson(req)) as { path?: string };
+        if (!body.path) {
+          send(res, 400, apiError("invalid", "path required"));
+          return;
+        }
+        send(res, 200, { detection: service.detectBackup(body.path) });
+        return;
+      }
+
+      if (req.method === "POST" && pathname.match(/^\/catalogs\/[^/]+\/unlock$/)) {
+        const catalogId = pathname.split("/")[2];
+        const body = (await readJson(req)) as {
+          profileId?: string;
+          locationId?: string;
+          password?: string;
+          rememberPassword?: boolean;
+        };
+        if (!body.profileId || !body.locationId || !body.password) {
+          send(res, 400, apiError("invalid", "profileId, locationId, password required"));
+          return;
+        }
+        try {
+          send(
+            res,
+            200,
+            await service.unlockBackupMount({
+              catalogId,
+              profileId: body.profileId,
+              locationId: body.locationId,
+              password: body.password,
+              rememberPassword: !!body.rememberPassword,
+            }),
+          );
+        } catch (e) {
+          const code = (e as Error & { code?: string }).code;
+          send(
+            res,
+            code === "not_found" ? 404 : 400,
+            apiError(code === "not_found" ? "not_found" : "invalid", e instanceof Error ? e.message : "unlock failed"),
+          );
+        }
+        return;
+      }
+
+      if (req.method === "POST" && pathname.match(/^\/catalogs\/[^/]+\/brute-unlock$/)) {
+        const catalogId = pathname.split("/")[2];
+        const body = (await readJson(req)) as {
+          profileId?: string;
+          locationId?: string;
+          seedPasswords?: string[];
+          resume?: boolean;
+        };
+        if (!body.profileId || !body.locationId) {
+          send(res, 400, apiError("invalid", "profileId, locationId required"));
+          return;
+        }
+        try {
+          const task = await service.bruteUnlockMount({
+            catalogId,
+            profileId: body.profileId,
+            locationId: body.locationId,
+            seedPasswords: body.seedPasswords || [],
+            resume: !!body.resume,
+          });
+          send(res, 200, { task });
+        } catch (e) {
+          const code = (e as Error & { code?: string }).code;
+          send(
+            res,
+            code === "not_found" ? 404 : 400,
+            apiError(code === "not_found" ? "not_found" : "invalid", e instanceof Error ? e.message : "brute failed"),
+          );
+        }
+        return;
+      }
+
+      if (req.method === "GET" && pathname.match(/^\/catalogs\/[^/]+\/phone-browser$/)) {
+        const catalogId = pathname.split("/")[2];
+        try {
+          send(res, 200, { categories: service.phoneBrowserForCatalog(catalogId) });
+        } catch (e) {
+          const code = (e as Error & { code?: string }).code;
+          send(
+            res,
+            code === "not_found" ? 404 : 400,
+            apiError(code === "not_found" ? "not_found" : "invalid", e instanceof Error ? e.message : "phone browser failed"),
+          );
+        }
         return;
       }
       if (req.method === "POST" && pathname === "/export/library") {
@@ -625,4 +1113,9 @@ export function createCatalogueServer(
       send(res, 500, apiError("invalid", e instanceof Error ? e.message : "internal error"));
     }
   });
+  // Undici drops idle sockets after 4s. Node's default keep-alive is 5s, so the
+  // server RSTs a connection the gateway is about to reuse (ECONNRESET).
+  server.keepAliveTimeout = 65_000;
+  server.headersTimeout = 70_000;
+  return server;
 }

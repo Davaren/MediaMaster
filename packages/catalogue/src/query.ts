@@ -24,6 +24,11 @@ type FileRow = {
   file_gps_lat: number | null;
   file_gps_lon: number | null;
   camera: string | null;
+  live_primary_id?: string | null;
+  live_companion_id?: string | null;
+  place_country?: string | null;
+  place_city?: string | null;
+  backup_source?: string | null;
 };
 
 type OverlayRow = {
@@ -72,19 +77,21 @@ export function queryCatalog(
         ? "name COLLATE NOCASE ASC"
         : "mtime DESC";
 
-  let limit = Math.min(Math.max(filter.limit ?? 100, 1), 500);
-  if (filter.mostRecentN) limit = Math.min(filter.mostRecentN, 500);
+  let limit = Math.min(Math.max(filter.limit ?? 100, 1), 100_000);
+  if (filter.mostRecentN) limit = Math.min(filter.mostRecentN, 100_000);
   const offset = filter.mostRecentN ? 0 : Math.max(filter.offset ?? 0, 0);
 
   const rows = catalogDb
     .prepare(
       `SELECT id, relative_path, name, kind, size, mtime, width, height, duration, capture_time,
-              missing, is_raw, has_thumb, file_gps_lat, file_gps_lon, camera
+              missing, is_raw, has_thumb, file_gps_lat, file_gps_lon, camera,
+              live_primary_id, live_companion_id, place_country, place_city, backup_source
        FROM file ${whereSql} ORDER BY ${order}`,
     )
     .all(...params) as FileRow[];
 
-  let items = rows.map((r) => toSummary(catalogDb, overlayDb, catalogId, r));
+  const lookups = loadQueryLookups(catalogDb, overlayDb);
+  let items = rows.map((r) => toSummary(catalogId, r, lookups));
 
   // Album membership filter
   if (filter.albumId && overlayDb) {
@@ -99,7 +106,9 @@ export function queryCatalog(
   }
 
   items = items.filter((item) => passesOverlayFilters(item, filter, overlayDb));
-  items = items.filter((item) => passesRestriction(item, filter, restriction, overlayDb));
+  items = items.filter((item) =>
+    passesRestriction(item, filter, restriction, lookups.dismissed.has(item.id)),
+  );
 
   if (filter.dateFrom || filter.dateTo) {
     items = items.filter((item) => {
@@ -110,8 +119,51 @@ export function queryCatalog(
     });
   }
 
-  if (filter.hasGeo) {
+  if (filter.hasGeo === true) {
     items = items.filter((i) => i.gpsLat != null && i.gpsLon != null);
+  }
+  if (filter.hasGeo === false) {
+    items = items.filter((i) => i.gpsLat == null || i.gpsLon == null);
+  }
+  if (filter.hideLiveCompanions) {
+    items = items.filter((i) => !i.isLiveCompanion);
+  }
+  if (filter.editedOnly) {
+    items = items.filter((i) => i.hasEdits);
+  }
+  if (filter.hasFaces) {
+    items = items.filter((i) => i.hasFaces);
+  }
+  if (filter.alone) {
+    items = items.filter((i) => i.hasFaces);
+  }
+  if (filter.backupSource) {
+    items = items.filter((i) => i.backupSource === filter.backupSource);
+  }
+  if (filter.placeCountry) {
+    const c = filter.placeCountry.toLowerCase();
+    items = items.filter((i) => (i.placeCountry || "").toLowerCase() === c);
+  }
+  if (filter.placeCity || filter.placeQuery) {
+    const q = (filter.placeCity || filter.placeQuery || "").toLowerCase();
+    items = items.filter(
+      (i) =>
+        (i.placeCity || "").toLowerCase().includes(q) ||
+        (i.placeCountry || "").toLowerCase().includes(q),
+    );
+  }
+  if (filter.peopleAny?.length) {
+    items = items.filter((i) =>
+      filter.peopleAny!.some((name) => personNamed(lookups.peopleNamesByFile.get(i.id), name)),
+    );
+  }
+  if (filter.peopleExclude?.length) {
+    items = items.filter(
+      (i) =>
+        !filter.peopleExclude!.some((name) =>
+          personNamed(lookups.peopleNamesByFile.get(i.id), name),
+        ),
+    );
   }
   if (filter.mapBounds) {
     const b = filter.mapBounds;
@@ -188,15 +240,8 @@ function passesRestriction(
   item: ItemSummary,
   filter: QueryFilter,
   restriction: RestrictionLevel,
-  overlayDb: CatalogDb | null,
+  dismissed: boolean,
 ): boolean {
-  const dismissed =
-    !!overlayDb &&
-    !!(
-      overlayDb.prepare(`SELECT 1 AS x FROM nsfw_dismissal WHERE file_id = ?`).get(item.id) as
-        | { x: number }
-        | undefined
-    );
   const isNsfw = item.nsfw && !(restriction !== "block_nsfw" && dismissed);
 
   if (restriction === "block_nsfw") {
@@ -224,13 +269,15 @@ export function getItem(
   const r = catalogDb
     .prepare(
       `SELECT id, relative_path, name, kind, size, mtime, width, height, duration, capture_time,
-              missing, is_raw, has_thumb, file_gps_lat, file_gps_lon, camera
+              missing, is_raw, has_thumb, file_gps_lat, file_gps_lon, camera,
+              live_primary_id, live_companion_id, place_country, place_city, backup_source
        FROM file WHERE id = ? AND missing = 0`,
     )
     .get(fileId) as FileRow | undefined;
   if (!r) return null;
-  const item = toSummary(catalogDb, overlayDb, catalogId, r);
-  if (!passesRestriction(item, {}, restriction, overlayDb)) return null;
+  const lookups = lookupForFile(catalogDb, overlayDb, fileId);
+  const item = toSummary(catalogId, r, lookups);
+  if (!passesRestriction(item, {}, restriction, lookups.dismissed.has(fileId))) return null;
   return item;
 }
 
@@ -280,27 +327,169 @@ export function getItemDetail(
   };
 }
 
-function toSummary(
+type QueryLookups = {
+  overlayByFile: Map<string, OverlayRow>;
+  tagsByFile: Map<string, string[]>;
+  nsfwFlagged: Set<string>;
+  faces: Set<string>;
+  edits: Set<string>;
+  stackByFile: Map<string, string>;
+  dismissed: Set<string>;
+  peopleNamesByFile: Map<string, string[]>;
+};
+
+function emptyLookups(): QueryLookups {
+  return {
+    overlayByFile: new Map(),
+    tagsByFile: new Map(),
+    nsfwFlagged: new Set(),
+    faces: new Set(),
+    edits: new Set(),
+    stackByFile: new Map(),
+    dismissed: new Set(),
+    peopleNamesByFile: new Map(),
+  };
+}
+
+function personNamed(names: string[] | undefined, wanted: string): boolean {
+  if (!names?.length) return false;
+  const w = wanted.trim().toLowerCase();
+  if (!w) return false;
+  return names.some((n) => {
+    const ln = n.toLowerCase();
+    return ln === w || ln.startsWith(`${w} `);
+  });
+}
+
+function readAll<T>(db: CatalogDb, sql: string): T[] {
+  try {
+    return db.prepare(sql).all() as T[];
+  } catch (e) {
+    const message = e instanceof Error ? e.message : String(e);
+    if (message.includes("no such table")) return [];
+    throw e;
+  }
+}
+
+/** One pass over overlay/nsfw/face tables. Per-file queries stall the catalogue for seconds. */
+function loadQueryLookups(catalogDb: CatalogDb, overlayDb: CatalogDb | null): QueryLookups {
+  const lookups = emptyLookups();
+  for (const row of readAll<{ file_id: string; flagged: number }>(
+    catalogDb,
+    `SELECT file_id, flagged FROM nsfw_cache`,
+  )) {
+    if (row.flagged) lookups.nsfwFlagged.add(row.file_id);
+  }
+  const faceFile = new Map<string, string>();
+  for (const row of readAll<{ id: string; file_id: string }>(
+    catalogDb,
+    `SELECT id, file_id FROM face_detection`,
+  )) {
+    lookups.faces.add(row.file_id);
+    faceFile.set(row.id, row.file_id);
+  }
+  if (!overlayDb) return lookups;
+  const personName = new Map<string, string>();
+  for (const row of readAll<{ id: string; name: string }>(overlayDb, `SELECT id, name FROM person`)) {
+    personName.set(row.id, row.name);
+  }
+  for (const row of readAll<{ face_id: string; person_id: string | null; status: string }>(
+    overlayDb,
+    `SELECT face_id, person_id, status FROM face_assignment WHERE person_id IS NOT NULL`,
+  )) {
+    if (row.status !== "assigned" || !row.person_id) continue;
+    const fileId = faceFile.get(row.face_id);
+    const name = personName.get(row.person_id);
+    if (!fileId || !name) continue;
+    const list = lookups.peopleNamesByFile.get(fileId);
+    if (list) {
+      if (!list.includes(name)) list.push(name);
+    } else {
+      lookups.peopleNamesByFile.set(fileId, [name]);
+    }
+  }
+  for (const row of readAll<OverlayRow & { file_id: string }>(overlayDb, `SELECT * FROM overlay`)) {
+    lookups.overlayByFile.set(row.file_id, row);
+  }
+  for (const row of readAll<{ file_id: string; tag: string }>(
+    overlayDb,
+    `SELECT file_id, tag FROM overlay_tag`,
+  )) {
+    const tags = lookups.tagsByFile.get(row.file_id);
+    if (tags) tags.push(row.tag);
+    else lookups.tagsByFile.set(row.file_id, [row.tag]);
+  }
+  for (const row of readAll<{ file_id: string }>(
+    overlayDb,
+    `SELECT file_id FROM edit_project WHERE has_edits = 1`,
+  )) {
+    lookups.edits.add(row.file_id);
+  }
+  for (const row of readAll<{ file_id: string; stack_id: string }>(
+    overlayDb,
+    `SELECT file_id, stack_id FROM stack_item`,
+  )) {
+    if (!lookups.stackByFile.has(row.file_id)) lookups.stackByFile.set(row.file_id, row.stack_id);
+  }
+  for (const row of readAll<{ file_id: string }>(overlayDb, `SELECT file_id FROM nsfw_dismissal`)) {
+    lookups.dismissed.add(row.file_id);
+  }
+  return lookups;
+}
+
+function lookupForFile(
   catalogDb: CatalogDb,
   overlayDb: CatalogDb | null,
-  catalogId: string,
-  r: FileRow,
-): ItemSummary {
-  const overlay = overlayDb
-    ? (overlayDb.prepare(`SELECT * FROM overlay WHERE file_id = ?`).get(r.id) as
-        | OverlayRow
-        | undefined)
-    : undefined;
-  const tags = overlayDb
-    ? (
-        overlayDb
-          .prepare(`SELECT tag FROM overlay_tag WHERE file_id = ?`)
-          .all(r.id) as { tag: string }[]
-      ).map((t) => t.tag)
-    : [];
+  fileId: string,
+): QueryLookups {
+  const lookups = emptyLookups();
   const nsfwFlag = catalogDb
     .prepare(`SELECT flagged FROM nsfw_cache WHERE file_id = ?`)
-    .get(r.id) as { flagged: number } | undefined;
+    .get(fileId) as { flagged: number } | undefined;
+  if (nsfwFlag?.flagged) lookups.nsfwFlagged.add(fileId);
+  try {
+    const face = catalogDb
+      .prepare(`SELECT 1 AS x FROM face_detection WHERE file_id = ? LIMIT 1`)
+      .get(fileId);
+    if (face) lookups.faces.add(fileId);
+  } catch {
+    /* table missing */
+  }
+  if (!overlayDb) return lookups;
+  const overlay = overlayDb.prepare(`SELECT * FROM overlay WHERE file_id = ?`).get(fileId) as
+    | OverlayRow
+    | undefined;
+  if (overlay) lookups.overlayByFile.set(fileId, overlay);
+  const tags = (
+    overlayDb.prepare(`SELECT tag FROM overlay_tag WHERE file_id = ?`).all(fileId) as { tag: string }[]
+  ).map((t) => t.tag);
+  if (tags.length) lookups.tagsByFile.set(fileId, tags);
+  try {
+    const edit = overlayDb
+      .prepare(`SELECT 1 AS x FROM edit_project WHERE file_id = ? AND has_edits = 1`)
+      .get(fileId);
+    if (edit) lookups.edits.add(fileId);
+  } catch {
+    /* table missing */
+  }
+  try {
+    const stack = overlayDb.prepare(`SELECT stack_id FROM stack_item WHERE file_id = ?`).get(fileId) as
+      | { stack_id: string }
+      | undefined;
+    if (stack) lookups.stackByFile.set(fileId, stack.stack_id);
+  } catch {
+    /* table missing */
+  }
+  const dismissed = overlayDb
+    .prepare(`SELECT 1 AS x FROM nsfw_dismissal WHERE file_id = ?`)
+    .get(fileId);
+  if (dismissed) lookups.dismissed.add(fileId);
+  return lookups;
+}
+
+function toSummary(catalogId: string, r: FileRow, lookups: QueryLookups): ItemSummary {
+  const overlay = lookups.overlayByFile.get(r.id);
+  const tags = lookups.tagsByFile.get(r.id) ?? [];
   const manualNsfw = tags.some((t) => t.toLowerCase() === "nsfw");
 
   let gpsLat: number | null = r.file_gps_lat;
@@ -335,7 +524,16 @@ function toSummary(
     missing: !!r.missing,
     raw: !!r.is_raw,
     hasThumb: !!r.has_thumb,
-    nsfw: !!(nsfwFlag?.flagged || manualNsfw),
+    nsfw: lookups.nsfwFlagged.has(r.id) || manualNsfw,
+    liveCompanionId: r.live_companion_id ?? null,
+    isLivePrimary: !!r.live_companion_id,
+    isLiveCompanion: !!r.live_primary_id,
+    placeCountry: r.place_country ?? null,
+    placeCity: r.place_city ?? null,
+    hasFaces: lookups.faces.has(r.id),
+    hasEdits: lookups.edits.has(r.id),
+    stackId: lookups.stackByFile.get(r.id) ?? null,
+    backupSource: (r.backup_source as ItemSummary["backupSource"]) ?? null,
   };
 }
 

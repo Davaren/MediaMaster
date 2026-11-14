@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Link, useParams } from "react-router-dom";
+import { Link, useLocation, useNavigate, useParams } from "react-router-dom";
 import type {
   AlbumSummary,
   ItemSummary,
@@ -8,14 +8,21 @@ import type {
   SmartAlbumSummary,
 } from "@mediamaster/shared/browser";
 import { clientApi } from "../api";
+import { FolderList } from "../components/FolderList";
 import { MapPanel } from "../components/MapPanel";
 import { SearchHub } from "../components/SearchHub";
 import { Viewer } from "../components/Viewer";
+import { useAssistant } from "../assistantSession";
 import { useApp } from "../state";
+
+const PAGE_SIZE = 100;
 
 export function BrowsePage() {
   const { locationId, albumId } = useParams();
+  const location = useLocation();
+  const navigate = useNavigate();
   const { locations, messages, refreshLocations, connected, session } = useApp();
+  const { browseFilter, ackBrowseFilter, setSelectedIds } = useAssistant();
   const [items, setItems] = useState<ItemSummary[]>([]);
   const [total, setTotal] = useState(0);
   const [filter, setFilter] = useState<QueryFilter>({ sort: "newest" });
@@ -28,33 +35,124 @@ export function BrowsePage() {
   const [folderPath, setFolderPath] = useState("");
   const [albumName, setAlbumName] = useState("");
   const [busy, setBusy] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [uploadStatus, setUploadStatus] = useState<string | null>(null);
+  const [viewMode, setViewMode] = useState<
+    "xlarge" | "large" | "medium" | "small" | "tiles" | "list" | "details"
+  >("medium");
+  const [groupBy, setGroupBy] = useState<QueryFilter["group"]>("none");
+  const [anchorIndex, setAnchorIndex] = useState<number | null>(null);
+  const [dateShiftDays, setDateShiftDays] = useState(0);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const gridRef = useRef<HTMLDivElement>(null);
+  const sentinelRef = useRef<HTMLDivElement>(null);
+  const itemsRef = useRef<ItemSummary[]>([]);
+  const totalRef = useRef(0);
+  const queryGen = useRef(0);
+  const chainRef = useRef(Promise.resolve());
+  const scopeRef = useRef<QueryFilter>({ sort: "newest" });
+  const loadMoreRef = useRef<() => void>(() => {});
 
   const isArchived = location.pathname.includes("/archived");
   const isDeleted = location.pathname.includes("/recently-deleted");
 
-  async function load() {
-    if (!connected) return;
-    try {
-      const next: QueryFilter = {
-        ...filter,
-        locationId,
-        albumId,
-        archived: isArchived ? "only" : undefined,
-        recentlyDeleted: isDeleted || undefined,
-      };
-      const result = await clientApi.query(next);
-      setItems(result.items);
-      setTotal(result.total);
-      setMapPoints(result.mapPoints ?? []);
-      void clientApi.setPriority(result.items.slice(0, 40).map((i) => i.id));
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : "Query failed");
-    }
+  scopeRef.current = {
+    ...filter,
+    locationId,
+    albumId,
+    archived: isArchived ? "only" : undefined,
+    recentlyDeleted: isDeleted || undefined,
+    limit: undefined,
+    offset: undefined,
+  };
+
+  function runSerialized(task: () => Promise<void>): Promise<void> {
+    const next = chainRef.current.then(task, task);
+    chainRef.current = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
   }
+
+  async function load(opts?: { reset?: boolean }) {
+    if (opts?.reset) {
+      queryGen.current += 1;
+      itemsRef.current = [];
+      totalRef.current = 0;
+      setItems([]);
+      setTotal(0);
+      setLoading(true);
+    }
+    const gen = queryGen.current;
+    await runSerialized(async () => {
+      if (!connected || gen !== queryGen.current) return;
+      const limit = Math.max(PAGE_SIZE, itemsRef.current.length);
+      try {
+        const result = await clientApi.query({
+          ...scopeRef.current,
+          offset: 0,
+          limit,
+        });
+        if (gen !== queryGen.current) return;
+        itemsRef.current = result.items;
+        totalRef.current = result.total;
+        setItems(result.items);
+        setTotal(result.total);
+        setMapPoints(result.mapPoints ?? []);
+        setErr(null);
+        void clientApi.setPriority(result.items.slice(0, 40).map((item) => item.id));
+      } catch (e) {
+        if (gen !== queryGen.current) return;
+        setErr(e instanceof Error ? e.message : "Query failed");
+      } finally {
+        if (gen === queryGen.current) setLoading(false);
+      }
+    });
+  }
+
+  async function loadMore() {
+    const gen = queryGen.current;
+    await runSerialized(async () => {
+      if (!connected || gen !== queryGen.current) return;
+      const loaded = itemsRef.current.length;
+      if (loaded === 0 || loaded >= totalRef.current) return;
+      setLoadingMore(true);
+      try {
+        const result = await clientApi.query({
+          ...scopeRef.current,
+          offset: loaded,
+          limit: PAGE_SIZE,
+        });
+        if (gen !== queryGen.current) return;
+        const seen = new Set(itemsRef.current.map((item) => item.id));
+        const extra = result.items.filter((item) => !seen.has(item.id));
+        if (!extra.length) {
+          totalRef.current = itemsRef.current.length;
+          setTotal(itemsRef.current.length);
+          return;
+        }
+        const next = [...itemsRef.current, ...extra];
+        itemsRef.current = next;
+        totalRef.current = result.total;
+        setItems(next);
+        setTotal(result.total);
+        if (result.mapPoints) setMapPoints(result.mapPoints);
+        void clientApi.setPriority(extra.slice(0, 40).map((item) => item.id));
+      } catch (e) {
+        if (gen !== queryGen.current) return;
+        setErr(e instanceof Error ? e.message : "Query failed");
+      } finally {
+        if (gen === queryGen.current) setLoadingMore(false);
+      }
+    });
+  }
+
+  loadMoreRef.current = () => {
+    void loadMore();
+  };
 
   async function loadAlbums() {
     try {
@@ -67,7 +165,8 @@ export function BrowsePage() {
   }
 
   useEffect(() => {
-    void load();
+    document.querySelector(".main")?.scrollTo({ top: 0 });
+    void load({ reset: true });
     void loadAlbums();
     const t = setInterval(() => void load(), 4000);
     return () => clearInterval(t);
@@ -75,12 +174,41 @@ export function BrowsePage() {
   }, [connected, filter, locationId, albumId, isArchived, isDeleted]);
 
   useEffect(() => {
+    if (viewerIndex == null || items.length >= total) return;
+    if (viewerIndex >= items.length - 8) loadMoreRef.current();
+  }, [viewerIndex, items.length, total]);
+
+  useEffect(() => {
+    const el = sentinelRef.current;
+    if (!el || isDeleted) return;
+    const root = el.closest(".main");
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) loadMoreRef.current();
+      },
+      { root: root instanceof HTMLElement ? root : null, rootMargin: "700px 0px" },
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [isDeleted, items.length, total]);
+
+  useEffect(() => {
+    if (!browseFilter) return;
+    setFilter(browseFilter);
+    ackBrowseFilter();
+  }, [browseFilter, ackBrowseFilter]);
+
+  useEffect(() => {
+    setSelectedIds([...selected]);
+  }, [selected, setSelectedIds]);
+
+  useEffect(() => {
     void clientApi.saveRestore({
       browseTarget: location.pathname,
-      filter,
-      viewMode: "grid",
+      filter: { ...filter, group: groupBy },
+      viewMode,
     });
-  }, [filter, locationId, albumId]);
+  }, [filter, locationId, albumId, viewMode, groupBy]);
 
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
@@ -110,11 +238,11 @@ export function BrowsePage() {
       }
       if (/^[0-5]$/.test(e.key) && selected.size) {
         const rating = e.key === "0" ? null : Number(e.key);
-        void clientApi.batchItems([...selected], { rating }).then(load);
+        void clientApi.batchItems([...selected], { rating }).then(() => load());
       }
       if (mod && e.shiftKey && e.key.toLowerCase() === "a" && selected.size) {
         e.preventDefault();
-        void clientApi.batchItems([...selected], { archived: true }).then(load);
+        void clientApi.batchItems([...selected], { archived: true }).then(() => load());
       }
     }
     window.addEventListener("keydown", onKey);
@@ -126,8 +254,24 @@ export function BrowsePage() {
     setBusy(true);
     setErr(null);
     try {
-      await clientApi.addLocation(folderPath.trim());
+      const added = await clientApi.addLocation(folderPath.trim());
       setFolderPath("");
+      const nestedCount = added.nested?.length ?? 0;
+      const parts: string[] = [];
+      if (added.alreadyMounted) parts.push(messages.folderAlreadyAdded);
+      else if (added.kind === "backup") {
+        parts.push(
+          added.locked
+            ? "Phone backup mounted (locked — unlock in Tools)"
+            : "Phone backup mounted",
+        );
+      }
+      if (nestedCount) {
+        parts.push(
+          `Mounted ${nestedCount} nested phone backup${nestedCount === 1 ? "" : "s"}`,
+        );
+      }
+      setUploadStatus(parts.length ? parts.join(" · ") : null);
       await refreshLocations();
       await load();
     } catch (e) {
@@ -222,11 +366,39 @@ export function BrowsePage() {
           <option value="name">{messages.sortName}</option>
           <option value="rating-desc">Rating</option>
         </select>
+        <select
+          aria-label="View mode"
+          value={viewMode}
+          onChange={(e) => setViewMode(e.target.value as typeof viewMode)}
+        >
+          <option value="xlarge">Extra large</option>
+          <option value="large">Large</option>
+          <option value="medium">Medium</option>
+          <option value="small">Small</option>
+          <option value="tiles">Tiles</option>
+          <option value="list">List</option>
+          <option value="details">Details</option>
+        </select>
+        <select
+          aria-label="Group"
+          value={groupBy ?? "none"}
+          onChange={(e) => setGroupBy(e.target.value as QueryFilter["group"])}
+        >
+          <option value="none">{messages.groupNone}</option>
+          <option value="year">{messages.groupYear}</option>
+          <option value="month">{messages.groupMonth}</option>
+          <option value="day">{messages.groupDay}</option>
+          <option value="type">{messages.groupType}</option>
+          <option value="country">Country</option>
+          <option value="city">City</option>
+        </select>
         <button type="button" className="btn" onClick={() => setShowMap((v) => !v)}>
           {messages.map}
         </button>
         <span style={{ color: "var(--muted)" }}>
-          {total} items · {selected.size} selected
+          {items.length > 0 && items.length < total ? `${items.length} of ${total}` : total} items
+          {" · "}
+          {selected.size} selected
         </span>
       </div>
 
@@ -238,6 +410,14 @@ export function BrowsePage() {
             const idx = items.findIndex((i) => i.id === id);
             if (idx >= 0) setViewerIndex(idx);
           }}
+          onBounds={(bounds) =>
+            setFilter((f) => ({
+              ...f,
+              mapBounds: bounds || undefined,
+              hasGeo: bounds ? true : f.hasGeo,
+              offset: 0,
+            }))
+          }
         />
       ) : null}
 
@@ -252,7 +432,7 @@ export function BrowsePage() {
             background: "var(--bg-elev)",
             color: "var(--text)",
           }}
-          placeholder="Folder path (e.g. D:\\Photos)"
+          placeholder="Folder or backup path (e.g. D:\\Photos)"
           value={folderPath}
           onChange={(e) => setFolderPath(e.target.value)}
           aria-label="Folder path"
@@ -278,6 +458,44 @@ export function BrowsePage() {
             <button
               type="button"
               className="btn"
+              onClick={() => void clientApi.embedItems([...selected]).then(() => setUploadStatus("Embed finished"))}
+            >
+              Embed metadata
+            </button>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => {
+                const dest = prompt("Destination folder (relative path)", "Sent");
+                if (!dest) return;
+                const loc = locationId || locations[0]?.id;
+                if (!loc) {
+                  setErr("Select a location for send/copy");
+                  return;
+                }
+                void clientApi
+                  .sendCopyPlan({
+                    locationId: loc,
+                    fileIds: [...selected],
+                    destRelative: dest,
+                    mode: "copy",
+                  })
+                  .then((r) => {
+                    if (!confirm(`Copy ${r.plan.items.length} file(s) to ${dest}?`)) return;
+                    return clientApi.sendCopyApply(loc, r.plan);
+                  })
+                  .then((r) => {
+                    if (r) setUploadStatus(`Copied ${r.copied ?? r.moved ?? 0}`);
+                    return load();
+                  })
+                  .catch((e: Error) => setErr(e.message));
+              }}
+            >
+              Send / copy
+            </button>
+            <button
+              type="button"
+              className="btn"
               onClick={() => {
                 const name = prompt("Album name", albumName || "Album");
                 if (!name) return;
@@ -293,11 +511,53 @@ export function BrowsePage() {
             >
               Add to album
             </button>
+            <label style={{ display: "flex", alignItems: "center", gap: 4 }}>
+              Shift dates
+              <input
+                type="number"
+                step="1"
+                value={dateShiftDays}
+                onChange={(e) => setDateShiftDays(Number(e.target.value))}
+                style={{ width: 64 }}
+                aria-label="Shift dates by days"
+              />
+              d
+            </label>
+            <button
+              type="button"
+              className="btn"
+              disabled={!dateShiftDays}
+              onClick={() => {
+                if (!dateShiftDays) return;
+                const shiftMs = dateShiftDays * 86_400_000;
+                void clientApi
+                  .batchItems([...selected], { dateShiftMs: shiftMs })
+                  .then(() => {
+                    setUploadStatus(`Shifted dates on ${selected.size} item(s)`);
+                    return load();
+                  });
+              }}
+            >
+              Apply date shift
+            </button>
+            <button type="button" className="btn" onClick={() => setSelected(new Set())}>
+              Clear
+            </button>
           </>
         ) : null}
       </div>
       {uploadStatus ? <p style={{ color: "var(--ok)" }}>{uploadStatus}</p> : null}
       {err ? <p style={{ color: "var(--danger)" }}>{err}</p> : null}
+      <FolderList
+        locations={locations}
+        messages={messages}
+        canEdit={session?.role !== "viewer"}
+        onChanged={async (removedId) => {
+          if (removedId && removedId === locationId) navigate("/browse");
+          await refreshLocations();
+          await load();
+        }}
+      />
 
       <div className="toolbar">
         <Link className="btn" to="/browse">
@@ -363,51 +623,51 @@ export function BrowsePage() {
         </button>
       </div>
 
-      {!locations.length && !items.length ? (
+      {loading && !items.length ? <p className="empty">{messages.loading}</p> : null}
+      {!loading && !locations.length && !items.length ? (
         <p className="empty">{messages.emptyLibrary}</p>
       ) : null}
-      {albumId && !items.length ? <p className="empty">{messages.emptyAlbum}</p> : null}
+      {!loading && albumId && !items.length ? <p className="empty">{messages.emptyAlbum}</p> : null}
 
       {isDeleted ? <DeletedList onChange={load} /> : (
-        <div className="grid" ref={gridRef}>
-          {items.map((item, index) => {
-            const isSel = selected.has(item.id);
-            return (
-              <button
-                type="button"
-                className="cell"
-                key={item.id}
-                onClick={(e) => {
-                  if (e.shiftKey || e.metaKey || e.ctrlKey) {
-                    setSelected((prev) => {
-                      const next = new Set(prev);
-                      if (next.has(item.id)) next.delete(item.id);
-                      else next.add(item.id);
-                      return next;
-                    });
-                  } else {
-                    setViewerIndex(index);
-                  }
-                }}
-                aria-label={item.name}
-                aria-pressed={isSel}
-                style={isSel ? { outline: "2px solid var(--accent)" } : undefined}
-              >
-                {item.hasThumb ? (
-                  <img src={clientApi.mediaUrl(item.id, "thumb")} alt="" loading="lazy" />
-                ) : (
-                  <div style={{ padding: "0.5rem", color: "var(--muted)", fontSize: "0.75rem" }}>
-                    {item.kind}
-                  </div>
-                )}
-                <span className="label">
-                  {item.rating ? `${item.rating}★ ` : ""}
-                  {item.name}
-                </span>
-              </button>
-            );
-          })}
-        </div>
+        <>
+          <BrowseGrid
+            items={items}
+            viewMode={viewMode}
+            groupBy={groupBy}
+            selected={selected}
+            gridRef={gridRef}
+            onOpen={(index) => setViewerIndex(index)}
+            onSelect={(index, e) => {
+              const item = items[index];
+              if (!item) return;
+              if (e.shiftKey && anchorIndex != null) {
+                const a = Math.min(anchorIndex, index);
+                const b = Math.max(anchorIndex, index);
+                setSelected(new Set(items.slice(a, b + 1).map((i) => i.id)));
+                return;
+              }
+              if (e.metaKey || e.ctrlKey) {
+                setSelected((prev) => {
+                  const next = new Set(prev);
+                  if (next.has(item.id)) next.delete(item.id);
+                  else next.add(item.id);
+                  return next;
+                });
+                setAnchorIndex(index);
+                return;
+              }
+              setSelected(new Set([item.id]));
+              setAnchorIndex(index);
+              setViewerIndex(index);
+            }}
+          />
+          {items.length > 0 && items.length < total ? (
+            <div ref={sentinelRef} className="load-more" aria-live="polite">
+              {loadingMore ? messages.loading : null}
+            </div>
+          ) : null}
+        </>
       )}
 
       {viewerIndex !== null && items[viewerIndex] ? (
@@ -418,8 +678,126 @@ export function BrowsePage() {
           onIndex={setViewerIndex}
           onChanged={load}
           canEdit={session?.role !== "viewer"}
+          selectionScope={[...selected]}
         />
       ) : null}
+    </div>
+  );
+}
+
+function groupKey(item: ItemSummary, groupBy: QueryFilter["group"]): string {
+  const t = item.captureTime ?? item.mtime;
+  const d = new Date(t);
+  if (groupBy === "year") return String(d.getUTCFullYear());
+  if (groupBy === "month") {
+    return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}`;
+  }
+  if (groupBy === "day") {
+    return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}-${String(d.getUTCDate()).padStart(2, "0")}`;
+  }
+  if (groupBy === "type") return item.kind;
+  if (groupBy === "country") return item.placeCountry || "Unknown country";
+  if (groupBy === "city") return item.placeCity || "Unknown city";
+  return "";
+}
+
+function BrowseGrid({
+  items,
+  viewMode,
+  groupBy,
+  selected,
+  gridRef,
+  onOpen,
+  onSelect,
+}: {
+  items: ItemSummary[];
+  viewMode: string;
+  groupBy: QueryFilter["group"];
+  selected: Set<string>;
+  gridRef: React.RefObject<HTMLDivElement | null>;
+  onOpen: (index: number) => void;
+  onSelect: (index: number, e: React.MouseEvent) => void;
+}) {
+  const sections: Array<{ title: string; entries: Array<{ item: ItemSummary; index: number }> }> = [];
+  if (!groupBy || groupBy === "none") {
+    sections.push({ title: "", entries: items.map((item, index) => ({ item, index })) });
+  } else {
+    const map = new Map<string, Array<{ item: ItemSummary; index: number }>>();
+    items.forEach((item, index) => {
+      const key = groupKey(item, groupBy);
+      const list = map.get(key) || [];
+      list.push({ item, index });
+      map.set(key, list);
+    });
+    for (const [title, entries] of map) sections.push({ title, entries });
+  }
+
+  return (
+    <div ref={gridRef}>
+      {sections.map((section) => (
+        <div key={section.title || "all"}>
+          {section.title ? <h3 className="group-header">{section.title}</h3> : null}
+          <div className={`grid view-${viewMode}`}>
+            {section.entries.map(({ item, index }) => {
+              const isSel = selected.has(item.id);
+              if (viewMode === "list" || viewMode === "details") {
+                return (
+                  <button
+                    type="button"
+                    className="row-cell"
+                    key={item.id}
+                    onClick={(e) => onSelect(index, e)}
+                    onDoubleClick={() => onOpen(index)}
+                    aria-pressed={isSel}
+                    style={isSel ? { outline: "2px solid var(--accent)" } : undefined}
+                  >
+                    {item.hasThumb ? (
+                      <img src={clientApi.mediaUrl(item.id, "thumb")} alt="" width={48} height={48} />
+                    ) : (
+                      <span className="kind-badge">{item.kind}</span>
+                    )}
+                    <span>
+                      {item.rating ? `${item.rating}★ ` : ""}
+                      {item.name}
+                    </span>
+                    {viewMode === "details" ? (
+                      <span style={{ color: "var(--muted)", fontSize: "0.8rem" }}>
+                        {item.width}×{item.height} · {new Date(item.mtime).toLocaleDateString()}
+                      </span>
+                    ) : null}
+                  </button>
+                );
+              }
+              return (
+                <button
+                  type="button"
+                  className="cell"
+                  key={item.id}
+                  onClick={(e) => onSelect(index, e)}
+                  onDoubleClick={() => onOpen(index)}
+                  aria-label={item.name}
+                  aria-pressed={isSel}
+                  style={isSel ? { outline: "2px solid var(--accent)" } : undefined}
+                >
+                  {item.hasThumb ? (
+                    <img src={clientApi.mediaUrl(item.id, "thumb")} alt="" loading="lazy" />
+                  ) : (
+                    <div style={{ padding: "0.5rem", color: "var(--muted)", fontSize: "0.75rem" }}>
+                      {item.kind}
+                    </div>
+                  )}
+                  {(viewMode === "tiles" || viewMode === "xlarge" || viewMode === "large") && (
+                    <span className="label">
+                      {item.rating ? `${item.rating}★ ` : ""}
+                      {item.name}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      ))}
     </div>
   );
 }

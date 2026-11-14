@@ -63,6 +63,15 @@ export type LocationSummary = {
   discoverReady: boolean;
 };
 
+export type ViewMode =
+  | "xlarge"
+  | "large"
+  | "medium"
+  | "small"
+  | "tiles"
+  | "list"
+  | "details";
+
 export type ItemSummary = {
   id: string;
   catalogId: string;
@@ -86,6 +95,15 @@ export type ItemSummary = {
   raw: boolean;
   hasThumb: boolean;
   nsfw: boolean;
+  liveCompanionId?: string | null;
+  isLivePrimary?: boolean;
+  isLiveCompanion?: boolean;
+  placeCountry?: string | null;
+  placeCity?: string | null;
+  hasFaces?: boolean;
+  hasEdits?: boolean;
+  stackId?: string | null;
+  backupSource?: "camera" | "messages" | "music" | "other" | null;
 };
 
 export type ItemDetail = ItemSummary & {
@@ -101,7 +119,7 @@ export type ItemDetail = ItemSummary & {
 export type QueryFilter = {
   kind?: MediaKind | "any";
   sort?: "newest" | "oldest" | "name" | "rating-desc";
-  group?: "none" | "year" | "month" | "day" | "type";
+  group?: "none" | "year" | "month" | "day" | "type" | "country" | "city";
   locationId?: string;
   albumId?: string;
   smartAlbumId?: string;
@@ -123,6 +141,16 @@ export type QueryFilter = {
   recentlyDeleted?: boolean;
   hideLiveCompanions?: boolean;
   mostRecentN?: number;
+  hasFaces?: boolean;
+  peopleAny?: string[];
+  peopleAll?: string[];
+  peopleExclude?: string[];
+  alone?: boolean;
+  editedOnly?: boolean;
+  backupSource?: "camera" | "messages" | "music";
+  placeQuery?: string;
+  placeCountry?: string;
+  placeCity?: string;
 };
 
 export type QueryResult = {

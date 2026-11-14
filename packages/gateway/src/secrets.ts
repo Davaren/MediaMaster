@@ -25,17 +25,32 @@ function loadKey(dataDir: string): Buffer {
   return fs.readFileSync(p);
 }
 
-export function storeSecret(db: DeploymentDb, dataDir: string, plaintext: string): string {
-  const id = newId();
+/** AES-256-GCM payload: 12-byte IV, 16-byte tag, ciphertext, base64. */
+export function encryptString(dataDir: string, plaintext: string): string {
   const key = loadKey(dataDir);
   const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv("aes-256-gcm", key, iv);
   const enc = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
   const tag = cipher.getAuthTag();
-  const payload = Buffer.concat([iv, tag, enc]).toString("base64");
+  return Buffer.concat([iv, tag, enc]).toString("base64");
+}
+
+export function decryptString(dataDir: string, payload: string): string {
+  const buf = Buffer.from(payload, "base64");
+  const iv = buf.subarray(0, 12);
+  const tag = buf.subarray(12, 28);
+  const data = buf.subarray(28);
+  const key = loadKey(dataDir);
+  const decipher = crypto.createDecipheriv("aes-256-gcm", key, iv);
+  decipher.setAuthTag(tag);
+  return Buffer.concat([decipher.update(data), decipher.final()]).toString("utf8");
+}
+
+export function storeSecret(db: DeploymentDb, dataDir: string, plaintext: string): string {
+  const id = newId();
   db.prepare(`INSERT INTO secret_store(id, ciphertext, created_at) VALUES (?, ?, ?)`).run(
     id,
-    payload,
+    encryptString(dataDir, plaintext),
     Date.now(),
   );
   return id;
@@ -47,14 +62,7 @@ export function readSecret(db: DeploymentDb, dataDir: string, ptr: string | null
     | { ciphertext: string }
     | undefined;
   if (!row) return null;
-  const buf = Buffer.from(row.ciphertext, "base64");
-  const iv = buf.subarray(0, 12);
-  const tag = buf.subarray(12, 28);
-  const data = buf.subarray(28);
-  const key = loadKey(dataDir);
-  const decipher = crypto.createDecipheriv("aes-256-gcm", key, iv);
-  decipher.setAuthTag(tag);
-  return Buffer.concat([decipher.update(data), decipher.final()]).toString("utf8");
+  return decryptString(dataDir, row.ciphertext);
 }
 
 export function deleteSecret(db: DeploymentDb, ptr: string | null): void {

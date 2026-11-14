@@ -1,0 +1,36 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  classifyAndroidMediaPath,
+  classifyIosMediaSource,
+  isSkippedBackupMediaPath,
+} from "./classify.js";
+
+test("classifyAndroidMediaPath maps DCIM and downloads to camera", () => {
+  assert.equal(classifyAndroidMediaPath("DCIM/Camera/IMG_001.jpg"), "camera");
+  assert.equal(classifyAndroidMediaPath("DCIM/Screenshots/shot.png"), "camera");
+  assert.equal(classifyAndroidMediaPath("Download/vacation.mp4"), "camera");
+});
+
+test("classifyAndroidMediaPath maps messaging and music paths", () => {
+  assert.equal(classifyAndroidMediaPath("data/com.android.providers.telephony/app_parts/a.jpg"), "messages");
+  assert.equal(classifyAndroidMediaPath("Media/audio/song.mp3"), "music");
+});
+
+test("classifyAndroidMediaPath skips cache and thumbnails", () => {
+  assert.equal(classifyAndroidMediaPath("DCIM/.thumbnails/x.jpg"), null);
+  assert.equal(isSkippedBackupMediaPath("foo/cache/bar.jpg"), true);
+});
+
+test("classifyIosMediaSource keeps camera SMS music and drops app sandboxes", () => {
+  assert.equal(classifyIosMediaSource("CameraRollDomain", "Media/DCIM/100APPLE/IMG_1.HEIC"), "camera");
+  assert.equal(
+    classifyIosMediaSource("MediaDomain", "Library/SMS/Attachments/ab/cd/file.jpg"),
+    "messages",
+  );
+  assert.equal(classifyIosMediaSource("MediaDomain", "iTunes_Control/Music/01/track.m4a"), "music");
+  assert.equal(
+    classifyIosMediaSource("AppDomain-com.example.app", "Documents/photo.jpg"),
+    null,
+  );
+});

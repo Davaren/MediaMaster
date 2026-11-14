@@ -19,10 +19,18 @@ export function ensureDataLayout(root: string): void {
     "profiles",
     "catalogs",
     "caches",
+    "backup-cache",
     "models",
     "holding",
     "diagnostics",
   ]) {
     fs.mkdirSync(path.join(root, sub), { recursive: true });
   }
+}
+
+export function catalogMediaRoot(dataDir: string, catalogId: string, fallbackRoot: string, mediaRootMeta: string | null): string {
+  if (mediaRootMeta && fs.existsSync(mediaRootMeta)) return mediaRootMeta;
+  const cache = path.join(dataDir, "backup-cache", catalogId);
+  if (mediaRootMeta === "cache" && fs.existsSync(cache)) return cache;
+  return fallbackRoot;
 }

@@ -1,0 +1,16 @@
+{
+  "name": "@mediamaster/mobile",
+  "version": "0.1.0",
+  "private": true,
+  "description": "MediaMaster mobile companion (Capacitor) — device gallery subset per spec §20",
+  "scripts": {
+    "build": "npm run typecheck",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@mediamaster/shared": "0.1.0"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.2"
+  }
+}

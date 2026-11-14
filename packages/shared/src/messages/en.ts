@@ -19,6 +19,12 @@ export const en = {
   tasks: "Tasks",
   assistant: "Assistant",
   addFolder: "Add folder",
+  folderAlreadyAdded: "This folder is already in the library.",
+  folders: "Folders",
+  rescan: "Rescan",
+  changePath: "Change path",
+  confirmDetach: "Remove this folder from the library? The files stay on disk.",
+  confirmPurge: "Remove this folder and delete its catalog and thumbnails? The files stay on disk.",
   upload: "Upload",
   albums: "Albums",
   collections: "Collections",
@@ -82,6 +88,10 @@ export const en = {
   duplicateSkip: "Skip duplicates",
   duplicateKeepBoth: "Keep both",
   cancelUpload: "Cancel upload",
+  knownPasswords: "Known passwords",
+  knownPasswordsHint: "Stored encrypted on this computer.",
+  addPassword: "Add password",
+  noKnownPasswords: "No known passwords yet.",
 } as const;
 
 export type MessageKey = keyof typeof en;

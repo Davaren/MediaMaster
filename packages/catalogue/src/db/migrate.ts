@@ -9,6 +9,26 @@ export function migrateCatalogDb(db: CatalogDb): void {
   if (!hasColumn(db, "file", "camera")) {
     db.exec(`ALTER TABLE file ADD COLUMN camera TEXT`);
   }
+  if (!hasColumn(db, "file", "thumb_failed")) {
+    db.exec(`ALTER TABLE file ADD COLUMN thumb_failed INTEGER NOT NULL DEFAULT 0`);
+  }
+  for (const [col, decl] of [
+    ["live_primary_id", "TEXT"],
+    ["live_companion_id", "TEXT"],
+    ["place_country", "TEXT"],
+    ["place_city", "TEXT"],
+    ["place_name", "TEXT"],
+    ["backup_source", "TEXT"],
+    ["origin_path", "TEXT"],
+    ["backup_domain", "TEXT"],
+    ["backup_file_id", "TEXT"],
+    ["message_chat_id", "TEXT"],
+    ["message_id", "TEXT"],
+  ] as const) {
+    if (!hasColumn(db, "file", col)) db.exec(`ALTER TABLE file ADD COLUMN ${col} ${decl}`);
+  }
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_file_backup_source ON file(backup_source);
+    CREATE INDEX IF NOT EXISTS idx_file_message_chat ON file(message_chat_id);`);
   db.exec(`
     CREATE TABLE IF NOT EXISTS nsfw_cache (
       file_id TEXT PRIMARY KEY REFERENCES file(id),
@@ -16,6 +36,27 @@ export function migrateCatalogDb(db: CatalogDb): void {
       score REAL,
       method TEXT
     );
+    CREATE TABLE IF NOT EXISTS place_cache (
+      lat REAL NOT NULL,
+      lon REAL NOT NULL,
+      country TEXT,
+      city TEXT,
+      name TEXT,
+      updated_at INTEGER NOT NULL,
+      PRIMARY KEY (lat, lon)
+    );
+    CREATE TABLE IF NOT EXISTS face_detection (
+      id TEXT PRIMARY KEY,
+      file_id TEXT NOT NULL REFERENCES file(id),
+      x REAL NOT NULL,
+      y REAL NOT NULL,
+      w REAL NOT NULL,
+      h REAL NOT NULL,
+      embedding BLOB,
+      tier TEXT,
+      created_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_face_file ON face_detection(file_id);
   `);
 }
 
@@ -74,6 +115,49 @@ export function migrateOverlayDb(db: CatalogDb): void {
       revision INTEGER NOT NULL DEFAULT 1,
       document_json TEXT NOT NULL,
       has_edits INTEGER NOT NULL DEFAULT 0,
+      updated_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS person (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      thumbnail_face_id TEXT,
+      created_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS face_assignment (
+      face_id TEXT PRIMARY KEY,
+      person_id TEXT,
+      status TEXT NOT NULL DEFAULT 'unassigned',
+      score REAL,
+      excluded_person_ids TEXT
+    );
+    CREATE TABLE IF NOT EXISTS stack (
+      id TEXT PRIMARY KEY,
+      cover_file_id TEXT,
+      created_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS stack_item (
+      stack_id TEXT NOT NULL,
+      file_id TEXT NOT NULL,
+      sort_order INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (stack_id, file_id)
+    );
+    CREATE TABLE IF NOT EXISTS character_sheet (
+      id TEXT PRIMARY KEY,
+      person_id TEXT NOT NULL,
+      label TEXT NOT NULL,
+      era TEXT,
+      active INTEGER NOT NULL DEFAULT 0,
+      slots_json TEXT NOT NULL,
+      created_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS remembered_backup_password (
+      location_id TEXT PRIMARY KEY,
+      ciphertext TEXT NOT NULL,
+      created_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS unlock_checkpoint (
+      location_id TEXT PRIMARY KEY,
+      payload_json TEXT NOT NULL,
       updated_at INTEGER NOT NULL
     );
   `);

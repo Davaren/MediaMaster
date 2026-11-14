@@ -1,5 +1,6 @@
 import type {
   AlbumSummary,
+  AssistantChatResponse,
   CollectionSummary,
   EditDocument,
   ExportMode,
@@ -39,10 +40,10 @@ export const clientApi = {
   health: () => api<HealthResponse>("/api/health"),
   session: () => api<SessionResponse>("/api/session"),
   providers: () => api<{ providers: OauthProviderPublic[] }>("/api/auth/providers"),
-  startAuth: (provider: string) =>
+  startAuth: (provider: string, returnTo?: string) =>
     api<{ authorizeUrl: string }>("/api/auth/start", {
       method: "POST",
-      body: JSON.stringify({ provider }),
+      body: JSON.stringify({ provider, returnTo }),
     }),
   signOut: () => api<{ ok: boolean }>("/api/auth/sign-out", { method: "POST", body: "{}" }),
   profiles: () => api<{ profiles: ProfileSummary[] }>("/api/profiles"),
@@ -74,14 +75,35 @@ export const clientApi = {
       method: "POST",
       body: JSON.stringify(body),
     }),
+  knownPasswords: () =>
+    api<{ passwords: { id: string; masked: string }[] }>("/api/known-passwords"),
+  addKnownPassword: (password: string) =>
+    api<{ added: boolean; passwords: { id: string; masked: string }[] }>("/api/known-passwords", {
+      method: "POST",
+      body: JSON.stringify({ password }),
+    }),
+  removeKnownPassword: (id: string) =>
+    api<{ passwords: { id: string; masked: string }[] }>(`/api/known-passwords/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+      body: "{}",
+    }),
   locations: () => api<{ locations: LocationSummary[] }>("/api/locations"),
   addLocation: (folderPath: string, label?: string) =>
-    api<{ locationId: string; catalogId: string; reused: boolean; task: TaskProgress | null }>(
+    api<{
+      locationId: string;
+      catalogId: string;
+      reused: boolean;
+      alreadyMounted?: boolean;
+      kind?: string;
+      locked?: boolean;
+      nested?: string[];
+      task: TaskProgress | null;
+    }>(
       "/api/locations",
       { method: "POST", body: JSON.stringify({ path: folderPath, label }) },
     ),
   rescan: (locationId: string) =>
-    api<{ task: TaskProgress }>(`/api/locations/${locationId}/rescan`, {
+    api<{ task: TaskProgress; nested?: string[] }>(`/api/locations/${locationId}/rescan`, {
       method: "POST",
       body: "{}",
     }),
@@ -183,6 +205,169 @@ export const clientApi = {
     api<{ task: TaskProgress }>("/api/ai/fixture", {
       method: "POST",
       body: JSON.stringify({ durationMs }),
+    }),
+  analyze: (body: Record<string, unknown> = {}) =>
+    api<{ task: TaskProgress }>("/api/ai/analyze", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  assistantChat: (message: string, selectedIds: string[] = []) =>
+    api<AssistantChatResponse>("/api/assistant/chat", {
+      method: "POST",
+      body: JSON.stringify({ message, selectedIds }),
+    }),
+  assistantConfirm: (id: string) =>
+    api<{ ok: boolean; label?: string; message?: string; taskId?: string; moved?: number; groups?: number }>(
+      "/api/assistant/confirm",
+      {
+        method: "POST",
+        body: JSON.stringify({ id }),
+      },
+    ),
+  generateMedia: (body: Record<string, unknown>) =>
+    api<{ task: TaskProgress }>("/api/ai/generate", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  saveGenerated: (body: { url: string; prompt: string }) =>
+    api<{ ok: boolean }>("/api/ai/generate/save", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  tasks: () => api<{ tasks: TaskProgress[] }>("/api/tasks"),
+  people: () => api<{ people: Array<{ id: string; name: string; photoCount: number }> }>("/api/people"),
+  createPerson: (name: string) =>
+    api<{ person: { id: string; name: string } }>("/api/people", {
+      method: "POST",
+      body: JSON.stringify({ name }),
+    }),
+  patchPerson: (id: string, body: Record<string, unknown>) =>
+    api<{ ok: boolean }>("/api/people", {
+      method: "POST",
+      body: JSON.stringify({ action: "rename", id, name: body.name }),
+    }),
+  deletePerson: (id: string) =>
+    api<{ ok: boolean }>("/api/people", {
+      method: "POST",
+      body: JSON.stringify({ action: "delete", id }),
+    }),
+  reviewFaces: (_filter?: string) =>
+    api<{ faces: Array<{ id: string; fileId: string; status: string }> }>("/api/review/faces"),
+  embedItems: (fileIds: string[], writeGps = false) =>
+    api<{ results: Array<{ id: string; ok: boolean; message?: string }> }>("/api/items/embed", {
+      method: "POST",
+      body: JSON.stringify({ fileIds, writeGps }),
+    }),
+  geocodeNow: (locationId?: string) =>
+    api<{ task: TaskProgress }>("/api/geocode", {
+      method: "POST",
+      body: JSON.stringify({ locationId }),
+    }),
+  addBackup: (folderPath: string, label?: string) =>
+    api<{ locationId: string; kind: string; locked: boolean; task: TaskProgress | null }>(
+      "/api/locations/backup",
+      { method: "POST", body: JSON.stringify({ path: folderPath, label }) },
+    ),
+  unlockBackup: (locationId: string, password: string, rememberPassword = false) =>
+    api<{ ok: boolean; task?: TaskProgress }>(`/api/locations/${locationId}/unlock`, {
+      method: "POST",
+      body: JSON.stringify({ password, rememberPassword }),
+    }),
+  bruteUnlock: (locationId: string, resume = false) =>
+    api<{ task: TaskProgress }>(`/api/locations/${locationId}/brute-unlock`, {
+      method: "POST",
+      body: JSON.stringify({ resume }),
+    }),
+  phoneBrowser: (locationId: string) =>
+    api<{ categories: Record<string, boolean> }>(`/api/locations/${locationId}/phone-browser`),
+  scanDuplicatesFull: (body: {
+    locationId: string;
+    similar?: boolean;
+    threshold?: number;
+    keepMode?: "largest" | "oldest" | "newest";
+  }) =>
+    api<{
+      groups: Array<{ id: string; kind: string; fileIds: string[]; keeperId: string | null }>;
+    }>("/api/duplicates/scan", { method: "POST", body: JSON.stringify(body) }),
+  findSimilar: (fileId: string) =>
+    api<{ fileIds: string[] }>(`/api/items/${fileId}/similar`, { method: "POST", body: "{}" }),
+  sendCopyPlan: (body: {
+    locationId: string;
+    fileIds: string[];
+    destRelative: string;
+    mode: "move" | "copy";
+  }) =>
+    api<{ plan: { items: Array<{ from: string; to: string; copyOnly: boolean }> } }>(
+      "/api/organize/send-copy/plan",
+      { method: "POST", body: JSON.stringify(body) },
+    ),
+  sendCopyApply: (locationId: string, plan: unknown) =>
+    api<{ moved: number; copied: number; errors: string[] }>("/api/organize/send-copy/apply", {
+      method: "POST",
+      body: JSON.stringify({ locationId, plan }),
+    }),
+  listEmptyFolders: (locationId: string) =>
+    api<{ folders: string[] }>("/api/organize/empty-folders", {
+      method: "POST",
+      body: JSON.stringify({ locationId, action: "list" }),
+    }),
+  removeEmptyFolders: (locationId: string, paths?: string[]) =>
+    api<{ removed: number; errors: string[] }>("/api/organize/empty-folders", {
+      method: "POST",
+      body: JSON.stringify({ locationId, action: "remove", paths }),
+    }),
+  repairScan: (locationId: string) =>
+    api<{ task: TaskProgress }>("/api/jobs/repair-scan", {
+      method: "POST",
+      body: JSON.stringify({ locationId }),
+    }),
+  straightenJob: (body: { locationId: string; degrees: number; fileIds: string[] }) =>
+    api<{ task: TaskProgress }>("/api/jobs/straighten", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  characterSheets: (personId: string) =>
+    api<{
+      sheets: Array<{
+        id: string;
+        personId: string;
+        label: string;
+        era: string | null;
+        active: boolean;
+        slots: Array<{ id: string; label: string; faceId?: string | null; fileId?: string | null }>;
+        createdAt: number;
+      }>;
+    }>(`/api/people/${personId}/character-sheets`),
+  characterSheetAction: (
+    personId: string,
+    body: Record<string, unknown> & { locationId?: string },
+  ) =>
+    api<unknown>(`/api/people/${personId}/character-sheets`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  exportEditDownload: (id: string, body: { catalogId: string }) =>
+    api<{ path: string; mode: ExportMode }>(`/api/items/${id}/export`, {
+      method: "POST",
+      body: JSON.stringify({ ...body, mode: "download" }),
+    }),
+  profileSettings: () => api<Record<string, unknown>>("/api/profile/settings"),
+  saveProfileSettings: (body: Record<string, unknown>) =>
+    api<{ ok: boolean }>("/api/profile/settings", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  clearCache: (category: string, locationId?: string) =>
+    api<{ ok: boolean }>("/api/cache/clear", {
+      method: "POST",
+      body: JSON.stringify({ category, locationId }),
+    }),
+  diagnosticsBundle: () =>
+    api<{ path: string }>("/api/diagnostics/bundle", { method: "POST", body: "{}" }),
+  catalogBackup: (outDir?: string) =>
+    api<{ path: string }>("/api/catalog/backup", {
+      method: "POST",
+      body: JSON.stringify({ outDir }),
     }),
   setPriority: (ids: string[]) =>
     api("/api/priority", { method: "POST", body: JSON.stringify({ ids }) }),

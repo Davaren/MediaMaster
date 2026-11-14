@@ -7,3 +7,4 @@ export * from "./pathNormalize.js";
 export * from "./ids.js";
 export * from "./searchGrammar.js";
 export * from "./editTypes.js";
+export * from "./assistant.js";

@@ -13,6 +13,7 @@ import {
 import type { CatalogDb } from "./db/catalog.js";
 import { cacheDir } from "./db/catalog.js";
 import sharp from "sharp";
+import { extractVideoPosterBuffer } from "./ffmpeg.js";
 
 export type UploadHooks = {
   onProgress: (batch: UploadBatch) => void;
@@ -120,6 +121,24 @@ export async function ingestUploadFile(opts: {
           `UPDATE file SET width = ?, height = ?, has_thumb = 1, enriched = 1 WHERE id = ?`,
         )
         .run(meta.width ?? null, meta.height ?? null, id);
+    } catch {
+      /* leave for enrich */
+    }
+  } else if (kind === "video") {
+    try {
+      const poster = await extractVideoPosterBuffer(abs);
+      const thumbPath = path.join(cacheDir(dataDir, catalogId), `${id}.jpg`);
+      const img = sharp(poster.buffer, { failOn: "none" });
+      const meta = await img.metadata();
+      await img
+        .resize(320, 320, { fit: "inside", withoutEnlargement: true })
+        .jpeg({ quality: 80 })
+        .toFile(thumbPath);
+      catalogDb
+        .prepare(
+          `UPDATE file SET width = ?, height = ?, duration = ?, has_thumb = 1, enriched = 1 WHERE id = ?`,
+        )
+        .run(meta.width ?? null, meta.height ?? null, poster.duration, id);
     } catch {
       /* leave for enrich */
     }

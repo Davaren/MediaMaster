@@ -38,7 +38,7 @@ import {
   updateSmartAlbum,
 } from "./albums.js";
 import { openCatalogDb, openOverlayDb, cacheDir, type CatalogDb } from "./db/catalog.js";
-import { enrichPending } from "./enrich.js";
+import { enrichPending, PENDING_ENRICH_WHERE } from "./enrich.js";
 import { batchOverlay, listTagSuggestions, patchOverlay, type OverlayPatch } from "./overlays.js";
 import { getItem, getItemDetail, queryCatalog } from "./query.js";
 import {
@@ -47,6 +47,7 @@ import {
   getMountCount,
   openRegistry,
   purgeCatalog,
+  reconcileMountCounts,
   setMountCount,
   updateCatalogRoot,
   type RegistryDb,
@@ -59,7 +60,27 @@ import {
   sweepExpired,
   trashFiles,
 } from "./trash.js";
-import { findExactDuplicates, pickKeeper, type DuplicateGroup } from "./duplicates.js";
+import {
+  backupPhoneBrowserCategories,
+  detectBackupRoot,
+  findNestedBackupRoots,
+  getRememberedPassword,
+  getUnlockCheckpoint,
+  runBruteForce,
+  seedFingerprint,
+  setRememberedPassword,
+  setUnlockCheckpoint,
+  tryBackupPassword,
+  type BackupKind,
+} from "./backups/index.js";
+import { materializeBackupForScan, resolveCatalogMediaRoot } from "./backups/materialize.js";
+import {
+  findExactDuplicates,
+  findSimilarDuplicates,
+  findSimilarTo,
+  pickKeeper,
+  type DuplicateGroup,
+} from "./duplicates.js";
 import {
   ensureEditedRender,
   exportEdited,
@@ -72,7 +93,25 @@ import {
   straightenInPlace,
 } from "./edit.js";
 import { exportLibraryPackage } from "./exportLibrary.js";
-import { applyOrganizePlan, buildOrganizePlan, type OrganizeMode, type OrganizePlan } from "./organize.js";
+import {
+  applyOrganizePlan,
+  applySendCopyPlan,
+  buildOrganizePlan,
+  listEmptyFolders as scanEmptyFolderPaths,
+  removeListedEmptyFolders,
+  type OrganizeMode,
+  type OrganizePlan,
+  type SendCopyPlan,
+} from "./organize.js";
+import { clearCacheCategory } from "./cacheClear.js";
+import {
+  autoFillSlots,
+  createCharacterSheet,
+  exportCharacterSheetPng,
+  listCharacterSheets,
+  updateCharacterSheet,
+  type CharacterSheet,
+} from "./characterSheet.js";
 import { ingestUploadFile } from "./upload.js";
 import { stopAllWatches, stopWatch, watchMount } from "./watch.js";
 
@@ -91,7 +130,30 @@ type ActiveScan = {
   catalogId: string;
   profileId: string;
   cancel: boolean;
+  taskType: TaskProgress["type"];
+  locationId?: string;
+  brutePause?: boolean;
 };
+
+type BrowseCache = {
+  key: string;
+  catalogStamp: string;
+  overlayStamp: string;
+  at: number;
+  items: ItemSummary[];
+  mapPoints: Array<{ id: string; lat: number; lon: number }>;
+  revision: number;
+};
+
+/** Keep scan metadata briefly so scroll pages don't each rescan the library. */
+const BROWSE_CACHE_MS = 60_000;
+
+/** Changes when this connection or another one writes, so scroll pages can reuse a filtered list. */
+function dbStamp(db: CatalogDb): string {
+  const changes = (db.prepare(`SELECT total_changes() AS c`).get() as { c: number }).c;
+  const version = db.pragma("data_version", { simple: true });
+  return `${changes}:${String(version)}`;
+}
 
 export class CatalogService {
   readonly dataDir: string;
@@ -101,7 +163,9 @@ export class CatalogService {
   private paused = false;
   private active: ActiveScan | null = null;
   private priorityIds: string[] = [];
+  private browseCache: BrowseCache | null = null;
   private uploads = new Map<string, UploadBatch & { cancel: boolean }>();
+  private recentTasks: TaskProgress[] = [];
   onEvent: ProgressListener = () => undefined;
 
   constructor(dataDir: string) {
@@ -112,8 +176,75 @@ export class CatalogService {
     setInterval(() => this.sweepAll(), 60 * 60 * 1000).unref?.();
   }
 
+  /** Finish thumbnail/metadata work left behind when a scan was interrupted. */
+  resumePendingEnrichment(): void {
+    const rows = this.registry
+      .prepare(`SELECT id, root_path FROM catalog_registry`)
+      .all() as { id: string; root_path: string }[];
+    void this.enrichBacklog(rows);
+  }
+
+  private async enrichBacklog(rows: { id: string; root_path: string }[]): Promise<void> {
+    for (const row of rows) {
+      while (this.active) {
+        await new Promise((r) => setTimeout(r, 400));
+      }
+      if (!fs.existsSync(row.root_path)) continue;
+      const db = this.getCatalogDb(row.id);
+      const pending = (
+        db.prepare(`SELECT COUNT(*) AS c FROM file WHERE ${PENDING_ENRICH_WHERE}`).get() as {
+          c: number;
+        }
+      ).c;
+      if (!pending) continue;
+      const taskId = newId();
+      const profileId = "";
+      this.active = { taskId, catalogId: row.id, profileId, cancel: false, taskType: "source_scan" };
+      const hooks = {
+        onProgress: (p: Partial<TaskProgress> & { phase: string }) => {
+          this.emitTask(
+            p.state === "done" || p.state === "cancelled" || p.state === "error"
+              ? "task.finished"
+              : "task.progress",
+            this.taskSnapshot(
+              taskId,
+              row.id,
+              profileId,
+              (p.state as TaskProgress["state"]) ?? "running",
+              p.phase,
+              p.progress,
+              p.message,
+            ),
+          );
+        },
+        shouldCancel: () => this.active?.cancel === true && this.active.taskId === taskId,
+        isPaused: () => this.paused,
+      };
+      try {
+        await enrichPending(db, this.dataDir, row.id, row.root_path, hooks, this.priorityIds);
+        const revision = (
+          db.prepare(`SELECT COALESCE(MAX(revision), 0) AS r FROM change_log`).get() as { r: number }
+        ).r;
+        this.onEvent({
+          type: "catalog.changed",
+          profileId,
+          revision,
+          hints: ["metadata"],
+          reset: false,
+        });
+      } catch (e) {
+        console.error(`[catalogue] enrich backlog failed for ${row.id}:`, e);
+      } finally {
+        if (this.active?.taskId === taskId) this.active = null;
+      }
+    }
+  }
+
   setPaused(paused: boolean): void {
     this.paused = paused;
+    if (paused && this.active?.taskType === "brute_unlock") {
+      this.active.brutePause = true;
+    }
   }
 
   isPaused(): boolean {
@@ -145,10 +276,85 @@ export class CatalogService {
     };
   }
 
+  ensureBackup(rootPath: string): {
+    catalogId: string;
+    reused: boolean;
+    rootPath: string;
+    kind: string;
+    locked: boolean;
+    indexesLibraryMedia: boolean;
+  } {
+    const detected = detectBackupRoot(rootPath);
+    if (!detected) {
+      const err = new Error("Path is not a recognized backup or export");
+      (err as Error & { code: string }).code = "invalid";
+      throw err;
+    }
+    const created = findOrCreateCatalog(this.registry, rootPath);
+    const db = this.getCatalogDb(created.catalogId);
+    db.prepare(
+      `INSERT INTO meta(key, value) VALUES ('location_kind', ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+    ).run(detected.kind);
+    db.prepare(
+      `INSERT INTO meta(key, value) VALUES ('backup_locked', ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+    ).run(detected.locked ? "1" : "0");
+    return {
+      catalogId: created.catalogId,
+      reused: created.reused,
+      rootPath: created.rootPath,
+      kind: detected.kind,
+      locked: detected.locked,
+      indexesLibraryMedia: detected.indexesLibraryMedia,
+    };
+  }
+
+  listPeople(profileId: string): Array<{ id: string; name: string; photoCount: number }> {
+    const overlay = this.getOverlayDb(profileId);
+    const rows = overlay.prepare(`SELECT id, name FROM person ORDER BY name`).all() as Array<{
+      id: string;
+      name: string;
+    }>;
+    return rows.map((r) => {
+      const count = (
+        overlay
+          .prepare(`SELECT COUNT(*) AS c FROM face_assignment WHERE person_id = ?`)
+          .get(r.id) as { c: number }
+      ).c;
+      return { id: r.id, name: r.name, photoCount: count };
+    });
+  }
+
+  createPerson(profileId: string, name: string): { id: string; name: string } {
+    const overlay = this.getOverlayDb(profileId);
+    const id = newId();
+    overlay
+      .prepare(`INSERT INTO person(id, name, created_at) VALUES (?, ?, ?)`)
+      .run(id, name.trim() || "Person", Date.now());
+    return { id, name: name.trim() || "Person" };
+  }
+
+  renamePerson(profileId: string, id: string, name: string): void {
+    this.getOverlayDb(profileId)
+      .prepare(`UPDATE person SET name = ? WHERE id = ?`)
+      .run(name.trim(), id);
+  }
+
+  deletePerson(profileId: string, id: string): void {
+    const overlay = this.getOverlayDb(profileId);
+    overlay.prepare(`UPDATE face_assignment SET person_id = NULL, status = 'unassigned' WHERE person_id = ?`).run(id);
+    overlay.prepare(`DELETE FROM person WHERE id = ?`).run(id);
+  }
+
   bumpMountCount(catalogId: string, delta: number): number {
     const next = Math.max(0, getMountCount(this.registry, catalogId) + delta);
     setMountCount(this.registry, catalogId, next);
     return next;
+  }
+
+  reconcileMountCounts(counts: Array<{ catalogId: string; mountCount: number }>): { updated: number } {
+    return reconcileMountCounts(this.registry, counts);
   }
 
   catalogInfo(catalogId: string) {
@@ -159,6 +365,8 @@ export class CatalogService {
     const fileCount = (
       db.prepare(`SELECT COUNT(*) AS c FROM file WHERE missing = 0`).get() as { c: number }
     ).c;
+    const backupKind = this.getMeta(catalogId, "location_kind");
+    const backupLocked = this.getMeta(catalogId, "backup_locked") === "1";
     return {
       catalogId,
       rootPath: row.root_path,
@@ -166,13 +374,267 @@ export class CatalogService {
       offline,
       mountCount: getMountCount(this.registry, catalogId),
       fileCount,
+      backupKind,
+      backupLocked,
     };
+  }
+
+  getMeta(catalogId: string, key: string): string | null {
+    const row = this.getCatalogDb(catalogId)
+      .prepare(`SELECT value FROM meta WHERE key = ?`)
+      .get(key) as { value: string } | undefined;
+    return row?.value ?? null;
+  }
+
+  setMeta(catalogId: string, key: string, value: string): void {
+    this.getCatalogDb(catalogId)
+      .prepare(
+        `INSERT INTO meta(key, value) VALUES (?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+      )
+      .run(key, value);
+  }
+
+  nestedBackups(folderPath: string): Promise<Array<{ path: string; kind: string; locked: boolean; label: string }>> {
+    // Exclude the folder itself — caller already mounts that path. Children only.
+    return findNestedBackupRoots(folderPath, { includeRoot: false }).then((rows) =>
+      rows.map((n) => ({
+        path: n.path,
+        kind: n.detection.kind,
+        locked: n.detection.locked,
+        label: n.detection.label,
+      })),
+    );
+  }
+
+  detectBackup(folderPath: string): {
+    kind: string;
+    locked: boolean;
+    label: string;
+    indexesLibraryMedia: boolean;
+  } | null {
+    const hit = detectBackupRoot(folderPath);
+    if (!hit) return null;
+    return {
+      kind: hit.kind,
+      locked: hit.locked,
+      label: hit.label,
+      indexesLibraryMedia: hit.indexesLibraryMedia,
+    };
+  }
+
+  phoneBrowserForCatalog(catalogId: string): Record<string, boolean> {
+    const info = this.catalogInfo(catalogId);
+    if (!info) throw Object.assign(new Error("not_found"), { code: "not_found" });
+    const kind = (info.backupKind as BackupKind | null) ?? detectBackupRoot(info.rootPath)?.kind;
+    return backupPhoneBrowserCategories(info.rootPath, kind ?? undefined);
+  }
+
+  async unlockBackupMount(opts: {
+    catalogId: string;
+    profileId: string;
+    locationId: string;
+    password: string;
+    rememberPassword: boolean;
+  }): Promise<{ ok: boolean; task?: TaskProgress }> {
+    const info = this.catalogInfo(opts.catalogId);
+    if (!info) throw Object.assign(new Error("not_found"), { code: "not_found" });
+    const kind = (this.getMeta(opts.catalogId, "location_kind") as BackupKind | null) ?? detectBackupRoot(info.rootPath)?.kind;
+    if (!kind) throw Object.assign(new Error("not a backup"), { code: "invalid" });
+    const ok = await tryBackupPassword(kind, info.rootPath, opts.password);
+    if (!ok) return { ok: false };
+    this.setMeta(opts.catalogId, "backup_locked", "0");
+    // Store in the encrypted overlay when the user asked to remember, or whenever we
+    // need the password for the follow-on extract/decrypt during rescan.
+    if (opts.password && (opts.rememberPassword || kind === "android_ab" || kind === "ios" || kind === "ios_legacy")) {
+      setRememberedPassword(this.getOverlayDb(opts.profileId), this.dataDir, opts.locationId, opts.password);
+    }
+    const task = await this.rescan(opts.catalogId, opts.profileId, {
+      unlockPassword: opts.password || undefined,
+      locationId: opts.locationId,
+    });
+    return { ok: true, task };
+  }
+
+  async bruteUnlockMount(opts: {
+    catalogId: string;
+    profileId: string;
+    locationId: string;
+    seedPasswords: string[];
+    resume?: boolean;
+  }): Promise<TaskProgress> {
+    const info = this.catalogInfo(opts.catalogId);
+    if (!info) throw Object.assign(new Error("not_found"), { code: "not_found" });
+    const kind = (this.getMeta(opts.catalogId, "location_kind") as BackupKind | null) ?? detectBackupRoot(info.rootPath)?.kind;
+    if (!kind) throw Object.assign(new Error("not a backup"), { code: "invalid" });
+    if (this.active) {
+      return this.taskSnapshot(
+        this.active.taskId,
+        opts.catalogId,
+        opts.profileId,
+        "running",
+        "brute_unlock",
+        undefined,
+        undefined,
+        this.active.taskType,
+      );
+    }
+    const overlay = this.getOverlayDb(opts.profileId);
+    const remembered = getRememberedPassword(overlay, this.dataDir, opts.locationId);
+    const seeds = [...opts.seedPasswords];
+    if (remembered) seeds.push(remembered);
+    const fingerprint = seedFingerprint(seeds);
+    let checkpoint = opts.resume ? getUnlockCheckpoint(overlay, opts.locationId) : null;
+    if (checkpoint && checkpoint.seedFingerprint !== fingerprint) checkpoint = null;
+
+    const taskId = newId();
+    this.active = {
+      taskId,
+      catalogId: opts.catalogId,
+      profileId: opts.profileId,
+      cancel: false,
+      taskType: "brute_unlock",
+      locationId: opts.locationId,
+      brutePause: false,
+    };
+    const emit = (state: TaskProgress["state"], phase: string, progress?: number, message?: string) => {
+      const t = this.taskSnapshot(
+        taskId,
+        opts.catalogId,
+        opts.profileId,
+        state,
+        phase,
+        progress,
+        message,
+        "brute_unlock",
+      );
+      this.emitTask(state === "done" || state === "error" || state === "cancelled" ? "task.finished" : "task.progress", t);
+    };
+    emit("running", "brute_unlock", 0, "Starting password search");
+
+    void (async () => {
+      try {
+        const outcome = await runBruteForce({
+          kind,
+          rootPath: info.rootPath,
+          seeds,
+          checkpoint,
+          shouldCancel: () => this.active?.taskId === taskId && this.active.cancel === true,
+          shouldPause: () => this.active?.taskId === taskId && this.active.brutePause === true,
+          onProgress: (p) => {
+            const pct = p.total ? Math.round((p.tried / p.total) * 100) : 0;
+            const sample = p.currentSample ? ` · sample ${p.currentSample}` : "";
+            emit("running", `brute_${p.tier}`, pct, `${p.tier}: ${p.tried}/${p.total}${sample}`);
+            setUnlockCheckpoint(overlay, opts.locationId, {
+              locationId: opts.locationId,
+              tier: p.tier,
+              tried: p.tried,
+              total: p.total,
+              status: "running",
+              seedFingerprint: fingerprint,
+              updatedAt: Date.now(),
+            });
+          },
+        });
+        if (outcome.found) {
+          markUnlocked(info.rootPath, outcome.password, kind);
+          this.setMeta(opts.catalogId, "backup_locked", "0");
+          setUnlockCheckpoint(overlay, opts.locationId, null);
+          emit("done", "unlocked", 100, "Password found");
+          await this.rescan(opts.catalogId, opts.profileId);
+          return;
+        }
+        if (outcome.found === false && "paused" in outcome && outcome.paused) {
+          setUnlockCheckpoint(overlay, opts.locationId, {
+            locationId: opts.locationId,
+            tier: outcome.tier,
+            tried: outcome.tried,
+            total: outcome.total,
+            status: "paused",
+            seedFingerprint: fingerprint,
+            updatedAt: Date.now(),
+          });
+          emit("paused", "brute_paused", undefined, "Paused — resume to continue");
+          return;
+        }
+        if (outcome.found === false && "cancelled" in outcome && outcome.cancelled) {
+          emit("cancelled", "brute_cancelled", undefined, "Cancelled");
+          return;
+        }
+        setUnlockCheckpoint(overlay, opts.locationId, null);
+        emit("done", "brute_exhausted", 100, "No password found");
+      } catch (e) {
+        emit("error", "brute_error", undefined, e instanceof Error ? e.message : "brute failed");
+      } finally {
+        if (this.active?.taskId === taskId) this.active = null;
+      }
+    })();
+
+    return this.taskSnapshot(taskId, opts.catalogId, opts.profileId, "running", "brute_unlock", 0, undefined, "brute_unlock");
+  }
+
+  sendCopyPlanForMounts(opts: {
+    mounts: Array<{ catalogId: string; rootPath: string; kind: string }>;
+    fileIds: string[];
+    destCatalogId: string;
+    destRelative: string;
+    mode: "move" | "copy";
+  }): SendCopyPlan & { items: Array<{ fileId: string; catalogId: string; from: string; to: string; copyOnly: boolean }> } {
+    const destMount = opts.mounts.find((m) => m.catalogId === opts.destCatalogId);
+    if (!destMount) throw Object.assign(new Error("dest catalog unknown"), { code: "invalid" });
+    const items: SendCopyPlan["items"] = [];
+    for (const fileId of opts.fileIds) {
+      for (const mount of opts.mounts) {
+        const db = this.getCatalogDb(mount.catalogId);
+        const row = db
+          .prepare(`SELECT id, relative_path, name FROM file WHERE id = ? AND missing = 0`)
+          .get(fileId) as { id: string; relative_path: string; name: string } | undefined;
+        if (!row) continue;
+        const backupSource = mount.kind === "backup" || mount.kind === "takeout" || mount.kind === "icloud_stub";
+        const copyOnly = backupSource || mount.catalogId !== opts.destCatalogId;
+        const from = path.join(mount.rootPath, row.relative_path);
+        const to = path.join(destMount.rootPath, opts.destRelative, row.name);
+        items.push({
+          fileId: row.id,
+          catalogId: mount.catalogId,
+          from,
+          to,
+          copyOnly,
+        });
+        break;
+      }
+    }
+    const forceCopy = items.some((i) => i.copyOnly);
+    return {
+      items,
+      destRelative: opts.destRelative,
+      mode: forceCopy ? "copy" : opts.mode,
+    };
+  }
+
+  sendCopyApply(profileId: string, destCatalogId: string, plan: SendCopyPlan) {
+    const info = this.catalogInfo(destCatalogId);
+    if (!info || info.offline) throw Object.assign(new Error("offline"), { code: "invalid" });
+    const result = applySendCopyPlan({
+      catalogDb: this.getCatalogDb(destCatalogId),
+      rootPath: info.rootPath,
+      plan,
+      profileId,
+    });
+    this.onEvent({
+      type: "catalog.changed",
+      profileId,
+      revision: 0,
+      hints: plan.mode === "move" ? ["move"] : ["add"],
+      reset: true,
+    });
+    return result;
   }
 
   async rescan(
     catalogId: string,
     profileId: string,
-    opts: { incremental?: boolean } = {},
+    opts: { incremental?: boolean; unlockPassword?: string; locationId?: string } = {},
   ): Promise<TaskProgress> {
     const info = this.catalogInfo(catalogId);
     if (!info) {
@@ -190,7 +652,7 @@ export class CatalogService {
     }
 
     const taskId = newId();
-    this.active = { taskId, catalogId, profileId, cancel: false };
+    this.active = { taskId, catalogId, profileId, cancel: false, taskType: "source_scan" };
     const task = this.taskSnapshot(taskId, catalogId, profileId, "running", "discovering");
     this.emitTask("task.progress", task);
 
@@ -228,13 +690,62 @@ export class CatalogService {
 
     void (async () => {
       try {
-        await discoverFolder(db, info.rootPath, DEFAULT_IGNORE_NAMES, hooks);
+        const locationKind = this.getMeta(catalogId, "location_kind") as BackupKind | null;
+        const locked = this.getMeta(catalogId, "backup_locked") === "1";
+        let mediaRoot = info.rootPath;
+
+        if (locationKind && locked) {
+          hooks.onProgress({
+            phase: "discover-ready",
+            progress: 100,
+            message: "Backup locked — unlock to index",
+            state: "done",
+          });
+        } else if (locationKind) {
+          const password =
+            opts.unlockPassword ||
+            (opts.locationId
+              ? getRememberedPassword(this.getOverlayDb(profileId), this.dataDir, opts.locationId)
+              : null) ||
+            undefined;
+          const materialized = await materializeBackupForScan({
+            kind: locationKind,
+            backupRoot: info.rootPath,
+            dataDir: this.dataDir,
+            catalogId,
+            password: password || undefined,
+            onProgress: (message) =>
+              hooks.onProgress({ phase: "discovering", progress: 0.05, message }),
+          });
+          mediaRoot = materialized.mediaRoot;
+          this.setMeta(catalogId, "media_root", mediaRoot);
+          if (materialized.skipLibraryMedia) {
+            // Takeout / iCloud stub: mark any prior media missing, do not walk.
+            const prior = db.prepare(`SELECT relative_path FROM file`).all() as {
+              relative_path: string;
+            }[];
+            const mark = db.prepare(`UPDATE file SET missing = 1 WHERE relative_path = ?`);
+            for (const row of prior) mark.run(row.relative_path);
+            hooks.onProgress({
+              phase: "discover-ready",
+              progress: 0.55,
+              message: "No library media for this backup kind",
+            });
+          } else {
+            await discoverFolder(db, mediaRoot, DEFAULT_IGNORE_NAMES, hooks, {
+              entries: materialized.entries,
+              classify: materialized.classify,
+            });
+          }
+        } else {
+          await discoverFolder(db, info.rootPath, DEFAULT_IGNORE_NAMES, hooks);
+        }
         if (!hooks.shouldCancel()) {
           await enrichPending(
             db,
             this.dataDir,
             catalogId,
-            info.rootPath,
+            mediaRoot,
             hooks,
             this.priorityIds,
           );
@@ -322,39 +833,84 @@ export class CatalogService {
       };
     }
 
-    const merged: ItemSummary[] = [];
+    const identity = {
+      ...effective,
+      offset: undefined,
+      limit: undefined,
+      mostRecentN: undefined,
+    };
+    const cacheKey = JSON.stringify({
+      catalogIds: [...new Set(catalogIds)].sort(),
+      profileId,
+      restriction,
+      filter: identity,
+    });
+    const catalogStamp = [...new Set(catalogIds)]
+      .sort()
+      .map((id) => dbStamp(this.getCatalogDb(id)))
+      .join("|");
+    const overlayStamp = dbStamp(overlay);
+
+    let merged: ItemSummary[];
     let revision = 0;
-    const mapPoints: Array<{ id: string; lat: number; lon: number }> = [];
-    for (const catalogId of catalogIds) {
-      const db = this.getCatalogDb(catalogId);
-      const part = queryCatalog(db, overlay, catalogId, {
-        ...effective,
-        limit: 100000,
-        offset: 0,
-      }, restriction);
-      merged.push(...part.items);
-      revision = Math.max(revision, part.revision);
-      if (part.mapPoints) mapPoints.push(...part.mapPoints);
+    let mapPoints: Array<{ id: string; lat: number; lon: number }>;
+    const cached = this.browseCache;
+    const catalogFresh =
+      !!cached &&
+      (cached.catalogStamp === catalogStamp || Date.now() - cached.at < BROWSE_CACHE_MS);
+    if (cached && cached.key === cacheKey && cached.overlayStamp === overlayStamp && catalogFresh) {
+      merged = cached.items;
+      revision = cached.revision;
+      mapPoints = cached.mapPoints;
+    } else {
+      merged = [];
+      mapPoints = [];
+      const seenCatalogs = new Set<string>();
+      for (const catalogId of catalogIds) {
+        if (seenCatalogs.has(catalogId)) continue;
+        seenCatalogs.add(catalogId);
+        const db = this.getCatalogDb(catalogId);
+        const part = queryCatalog(
+          db,
+          overlay,
+          catalogId,
+          { ...effective, mostRecentN: undefined, limit: 100000, offset: 0 },
+          restriction,
+        );
+        merged.push(...part.items);
+        revision = Math.max(revision, part.revision);
+        if (part.mapPoints) mapPoints.push(...part.mapPoints);
+      }
+
+      const sort = effective.sort ?? "newest";
+      merged.sort((a, b) => {
+        if (sort === "name") return a.name.localeCompare(b.name);
+        if (sort === "oldest") return a.mtime - b.mtime;
+        if (sort === "rating-desc") return (b.rating ?? 0) - (a.rating ?? 0);
+        return b.mtime - a.mtime;
+      });
+      if (mapPoints.length > 5000) mapPoints = mapPoints.slice(0, 5000);
+      this.browseCache = {
+        key: cacheKey,
+        catalogStamp,
+        overlayStamp,
+        at: Date.now(),
+        items: merged,
+        mapPoints,
+        revision,
+      };
     }
 
-    const sort = effective.sort ?? "newest";
-    merged.sort((a, b) => {
-      if (sort === "name") return a.name.localeCompare(b.name);
-      if (sort === "oldest") return a.mtime - b.mtime;
-      if (sort === "rating-desc") return (b.rating ?? 0) - (a.rating ?? 0);
-      return b.mtime - a.mtime;
-    });
-    const offset = effective.offset ?? 0;
+    const offset = effective.mostRecentN ? 0 : Math.max(effective.offset ?? 0, 0);
     let limit = effective.limit ?? 100;
-    if (effective.mostRecentN) {
-      limit = effective.mostRecentN;
-    }
+    if (effective.mostRecentN) limit = effective.mostRecentN;
+    limit = Math.min(Math.max(limit, 1), 10_000);
     const page = merged.slice(offset, offset + limit);
     return {
       items: page,
       total: merged.length,
       revision,
-      mapPoints: mapPoints.length > 5000 ? mapPoints.slice(0, 5000) : mapPoints,
+      mapPoints,
     };
   }
 
@@ -451,7 +1007,31 @@ export class CatalogService {
     patchOverlay(this.getOverlayDb(profileId), fileId, patch);
   }
   batchPatch(profileId: string, fileIds: string[], patch: OverlayPatch): void {
-    batchOverlay(this.getOverlayDb(profileId), fileIds, patch);
+    const overlay = this.getOverlayDb(profileId);
+    if (patch.dateShiftMs != null) {
+      batchOverlay(overlay, fileIds, patch, (fileId) => this.effectiveCaptureMs(fileId));
+      return;
+    }
+    batchOverlay(overlay, fileIds, patch);
+  }
+
+  private effectiveCaptureMs(fileId: string): number {
+    for (const [, overlay] of this.overlays) {
+      const o = overlay
+        .prepare(`SELECT date_override FROM overlay WHERE file_id = ?`)
+        .get(fileId) as { date_override: number | null } | undefined;
+      if (o?.date_override != null) return o.date_override;
+    }
+    const rows = this.registry
+      .prepare(`SELECT id FROM catalog_registry`)
+      .all() as { id: string }[];
+    for (const { id } of rows) {
+      const row = this.getCatalogDb(id)
+        .prepare(`SELECT capture_time, mtime FROM file WHERE id = ? AND missing = 0`)
+        .get(fileId) as { capture_time: number | null; mtime: number } | undefined;
+      if (row) return row.capture_time ?? row.mtime;
+    }
+    return Date.now();
   }
   tagSuggestions(profileId: string, prefix = ""): string[] {
     return listTagSuggestions(this.getOverlayDb(profileId), prefix);
@@ -782,8 +1362,27 @@ export class CatalogService {
   }
 
   // —— Phase 6 tools ——
-  scanDuplicates(catalogId: string): DuplicateGroup[] {
-    return findExactDuplicates(this.getCatalogDb(catalogId));
+  scanDuplicates(
+    catalogId: string,
+    opts: {
+      similar?: boolean;
+      threshold?: number;
+      keepMode?: "largest" | "oldest" | "newest";
+    } = {},
+  ): DuplicateGroup[] {
+    const db = this.getCatalogDb(catalogId);
+    const keepMode = opts.keepMode ?? "largest";
+    const exact = findExactDuplicates(db).map((g) => ({
+      ...g,
+      keeperId: pickKeeper(db, g.fileIds, keepMode),
+    }));
+    if (!opts.similar) return exact;
+    const similar = findSimilarDuplicates(db, opts.threshold ?? 8, keepMode);
+    return [...exact, ...similar];
+  }
+
+  similarTo(catalogId: string, fileId: string): string[] {
+    return findSimilarTo(this.getCatalogDb(catalogId), fileId);
   }
 
   pickDuplicateKeeper(
@@ -828,6 +1427,526 @@ export class CatalogService {
     });
   }
 
+  listTasks(): TaskProgress[] {
+    const active =
+      this.active != null
+        ? [
+            this.taskSnapshot(
+              this.active.taskId,
+              this.active.catalogId,
+              this.active.profileId,
+              "running",
+              this.active.taskType || "source_scan",
+              undefined,
+              undefined,
+              this.active.taskType || "source_scan",
+            ),
+          ]
+        : [];
+    return [...active, ...this.recentTasks];
+  }
+
+  clearCatalogCache(catalogId: string, category: string): void {
+    clearCacheCategory(this.dataDir, this.getCatalogDb(catalogId), catalogId, category);
+  }
+
+  /** Resolve a file id across open / registry catalogs. */
+  locateFile(fileId: string): {
+    catalogId: string;
+    absPath: string;
+    relativePath: string;
+    readOnly: boolean;
+  } | null {
+    const rows = this.registry
+      .prepare(`SELECT id, root_path FROM catalog_registry`)
+      .all() as { id: string; root_path: string }[];
+    for (const row of rows) {
+      const db = this.getCatalogDb(row.id);
+      const file = db
+        .prepare(`SELECT relative_path FROM file WHERE id = ? AND missing = 0`)
+        .get(fileId) as { relative_path: string } | undefined;
+      if (!file) continue;
+      const kind =
+        (
+          db.prepare(`SELECT value FROM meta WHERE key = 'location_kind'`).get() as
+            | { value: string }
+            | undefined
+        )?.value ?? "folder";
+      const locked =
+        (
+          db.prepare(`SELECT value FROM meta WHERE key = 'backup_locked'`).get() as
+            | { value: string }
+            | undefined
+        )?.value === "1";
+      const mediaRootMeta =
+        (
+          db.prepare(`SELECT value FROM meta WHERE key = 'media_root'`).get() as
+            | { value: string }
+            | undefined
+        )?.value ?? null;
+      const mediaRoot = resolveCatalogMediaRoot(this.dataDir, row.id, row.root_path, mediaRootMeta);
+      const readOnly =
+        locked ||
+        kind === "backup" ||
+        kind === "ios" ||
+        kind === "ios_legacy" ||
+        kind === "android_ab" ||
+        kind === "android_tree" ||
+        kind === "smart_switch" ||
+        kind === "takeout" ||
+        kind === "icloud_stub";
+      return {
+        catalogId: row.id,
+        absPath: path.join(mediaRoot, file.relative_path),
+        relativePath: file.relative_path,
+        readOnly,
+      };
+    }
+    return null;
+  }
+
+  async embedItems(
+    profileId: string,
+    fileIds: string[],
+    writeGps = false,
+  ): Promise<Array<{ id: string; ok: boolean; message?: string }>> {
+    const { embedMetadataIntoFile } = await import("./embed.js");
+    const overlay = this.getOverlayDb(profileId);
+    const results: Array<{ id: string; ok: boolean; message?: string }> = [];
+    for (const id of fileIds) {
+      const loc = this.locateFile(id);
+      if (!loc) {
+        results.push({ id, ok: false, message: "missing" });
+        continue;
+      }
+      const row = overlay
+        .prepare(
+          `SELECT caption, notes, rating, date_override, gps_lat, gps_lon, gps_cleared FROM overlay WHERE file_id = ?`,
+        )
+        .get(id) as
+        | {
+            caption: string | null;
+            notes: string | null;
+            rating: number | null;
+            date_override: number | null;
+            gps_lat: number | null;
+            gps_lon: number | null;
+            gps_cleared: number;
+          }
+        | undefined;
+      const tags = (
+        overlay
+          .prepare(`SELECT tag FROM overlay_tag WHERE file_id = ? AND kind = 'user'`)
+          .all(id) as { tag: string }[]
+      ).map((t) => t.tag);
+      const result = await embedMetadataIntoFile(
+        loc.absPath,
+        {
+          caption: row?.caption,
+          notes: row?.notes,
+          rating: row?.rating,
+          dateTaken: row?.date_override,
+          tags,
+          gpsLat: row?.gps_cleared ? null : row?.gps_lat,
+          gpsLon: row?.gps_cleared ? null : row?.gps_lon,
+          writeGps,
+        },
+        loc.readOnly,
+      );
+      if (result.ok) this.audit(loc.catalogId, profileId, "embed", id, { writeGps });
+      results.push({ id, ok: result.ok, message: result.message });
+    }
+    return results;
+  }
+
+  listReviewFaces(
+    profileId: string,
+    filter = "unassigned",
+  ): Array<{ id: string; fileId: string; status: string; personId: string | null }> {
+    const overlay = this.getOverlayDb(profileId);
+    const catalogs = this.registry
+      .prepare(`SELECT id FROM catalog_registry`)
+      .all() as { id: string }[];
+    const out: Array<{ id: string; fileId: string; status: string; personId: string | null }> = [];
+    for (const { id: catalogId } of catalogs) {
+      const faces = this.getCatalogDb(catalogId)
+        .prepare(`SELECT id, file_id FROM face_detection ORDER BY created_at DESC LIMIT 500`)
+        .all() as { id: string; file_id: string }[];
+      for (const f of faces) {
+        const assignment = overlay
+          .prepare(`SELECT person_id, status FROM face_assignment WHERE face_id = ?`)
+          .get(f.id) as { person_id: string | null; status: string } | undefined;
+        const status = assignment?.status ?? "unassigned";
+        if (filter === "unassigned" && status !== "unassigned") continue;
+        if (filter === "assigned" && status === "unassigned") continue;
+        out.push({
+          id: f.id,
+          fileId: f.file_id,
+          status,
+          personId: assignment?.person_id ?? null,
+        });
+      }
+    }
+    return out.slice(0, 200);
+  }
+
+  ingestFaceDetections(
+    catalogId: string,
+    profileId: string,
+    faces: Array<{
+      id?: string;
+      fileId: string;
+      x: number;
+      y: number;
+      w: number;
+      h: number;
+      embedding?: Buffer | null;
+      tier?: string;
+    }>,
+  ): number {
+    const db = this.getCatalogDb(catalogId);
+    const overlay = this.getOverlayDb(profileId);
+    const insert = db.prepare(
+      `INSERT OR REPLACE INTO face_detection(id, file_id, x, y, w, h, embedding, tier, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    const assign = overlay.prepare(
+      `INSERT OR IGNORE INTO face_assignment(face_id, person_id, status, score, excluded_person_ids)
+       VALUES (?, NULL, 'unassigned', NULL, '[]')`,
+    );
+    let n = 0;
+    for (const face of faces) {
+      const id = face.id || newId();
+      insert.run(
+        id,
+        face.fileId,
+        face.x,
+        face.y,
+        face.w,
+        face.h,
+        face.embedding ?? null,
+        face.tier ?? "essential",
+        Date.now(),
+      );
+      assign.run(id);
+      n += 1;
+    }
+    return n;
+  }
+
+  startGeocodeJob(
+    catalogId: string,
+    profileId: string,
+    baseUrl?: string,
+  ): TaskProgress {
+    const info = this.catalogInfo(catalogId);
+    if (!info || info.offline) throw Object.assign(new Error("offline"), { code: "invalid" });
+    if (this.active) {
+      return this.taskSnapshot(
+        this.active.taskId,
+        this.active.catalogId,
+        this.active.profileId,
+        "running",
+        this.active.taskType || "source_scan",
+      );
+    }
+    const taskId = newId();
+    this.active = {
+      taskId,
+      catalogId,
+      profileId,
+      cancel: false,
+      taskType: "geocode",
+    };
+    const task = this.taskSnapshot(taskId, catalogId, profileId, "running", "geocode", 0, "Geocoding");
+    this.emitTask("task.progress", task);
+    void (async () => {
+      try {
+        const { geocodeFileRow } = await import("./geocode.js");
+        const db = this.getCatalogDb(catalogId);
+        const rows = db
+          .prepare(
+            `SELECT id, file_gps_lat, file_gps_lon FROM file
+             WHERE missing = 0 AND file_gps_lat IS NOT NULL AND file_gps_lon IS NOT NULL
+               AND (place_country IS NULL OR place_city IS NULL)
+             LIMIT 2000`,
+          )
+          .all() as Array<{ id: string; file_gps_lat: number; file_gps_lon: number }>;
+        let done = 0;
+        for (const row of rows) {
+          if (this.active?.cancel && this.active.taskId === taskId) break;
+          while (this.paused) await new Promise((r) => setTimeout(r, 300));
+          await geocodeFileRow(db, row.id, row.file_gps_lat, row.file_gps_lon, baseUrl);
+          done += 1;
+          if (done % 10 === 0) {
+            this.emitTask(
+              "task.progress",
+              this.taskSnapshot(
+                taskId,
+                catalogId,
+                profileId,
+                "running",
+                "geocode",
+                done / Math.max(1, rows.length),
+                `${done}/${rows.length}`,
+              ),
+            );
+          }
+        }
+        const finished = this.taskSnapshot(
+          taskId,
+          catalogId,
+          profileId,
+          this.active?.cancel ? "cancelled" : "done",
+          "geocode",
+          1,
+          `Geocoded ${done}`,
+        );
+        this.recentTasks.unshift(finished);
+        this.recentTasks = this.recentTasks.slice(0, 40);
+        this.emitTask("task.finished", finished);
+      } catch (e) {
+        const finished = this.taskSnapshot(
+          taskId,
+          catalogId,
+          profileId,
+          "error",
+          "geocode",
+          0,
+          e instanceof Error ? e.message : "geocode failed",
+        );
+        this.recentTasks.unshift(finished);
+        this.emitTask("task.finished", finished);
+      } finally {
+        if (this.active?.taskId === taskId) this.active = null;
+      }
+    })();
+    return task;
+  }
+
+  listEmptyFolders(catalogId: string): string[] {
+    const info = this.catalogInfo(catalogId);
+    if (!info) return [];
+    return scanEmptyFolderPaths(info.rootPath);
+  }
+
+  removeEmptyFolders(catalogId: string, paths?: string[]): { removed: number; errors: string[] } {
+    const info = this.catalogInfo(catalogId);
+    if (!info) return { removed: 0, errors: ["not_found"] };
+    const rel = paths?.length ? paths : scanEmptyFolderPaths(info.rootPath);
+    return removeListedEmptyFolders(info.rootPath, rel);
+  }
+
+  startRepairScan(catalogId: string, profileId: string): TaskProgress {
+    const info = this.catalogInfo(catalogId);
+    if (!info || info.offline) throw Object.assign(new Error("offline"), { code: "invalid" });
+    if (this.active) {
+      return this.taskSnapshot(
+        this.active.taskId,
+        this.active.catalogId,
+        this.active.profileId,
+        "running",
+        this.active.taskType || "source_scan",
+      );
+    }
+    const taskId = newId();
+    this.active = {
+      taskId,
+      catalogId,
+      profileId,
+      cancel: false,
+      taskType: "repair_scan",
+    };
+    const task = this.taskSnapshot(taskId, catalogId, profileId, "running", "repairing", 0, undefined, "repair_scan");
+    this.emitTask("task.progress", task);
+    const db = this.getCatalogDb(catalogId);
+    const rows = db
+      .prepare(
+        `SELECT id, relative_path FROM file WHERE missing = 0 AND kind = 'photo' AND extension IN ('.jpg','.jpeg','.png')`,
+      )
+      .all() as Array<{ id: string; relative_path: string }>;
+    void (async () => {
+      let done = 0;
+      let fixed = 0;
+      const errors: string[] = [];
+      for (const row of rows) {
+        if (this.active?.cancel) break;
+        const abs = path.join(info.rootPath, row.relative_path);
+        const r = await repairInPlace(abs);
+        if (r.ok) fixed += 1;
+        else if (r.message) errors.push(`${row.relative_path}: ${r.message}`);
+        done += 1;
+        const t = this.taskSnapshot(
+          taskId,
+          catalogId,
+          profileId,
+          "running",
+          "repairing",
+          done / Math.max(1, rows.length),
+          `Repaired ${fixed} of ${done}`,
+          "repair_scan",
+        );
+        this.emitTask("task.progress", t);
+      }
+      const final = this.taskSnapshot(
+        taskId,
+        catalogId,
+        profileId,
+        this.active?.cancel ? "cancelled" : "done",
+        "finished",
+        1,
+        JSON.stringify({ fixed, total: rows.length, errors: errors.slice(0, 20) }),
+        "repair_scan",
+      );
+      this.emitTask("task.finished", final);
+      if (this.active?.taskId === taskId) this.active = null;
+    })();
+    return task;
+  }
+
+  startStraightenJob(
+    catalogId: string,
+    profileId: string,
+    degrees: number,
+    fileIds: string[],
+  ): TaskProgress {
+    const info = this.catalogInfo(catalogId);
+    if (!info || info.offline) throw Object.assign(new Error("offline"), { code: "invalid" });
+    if (this.active) {
+      return this.taskSnapshot(
+        this.active.taskId,
+        this.active.catalogId,
+        this.active.profileId,
+        "running",
+        this.active.taskType || "source_scan",
+      );
+    }
+    const taskId = newId();
+    this.active = { taskId, catalogId, profileId, cancel: false, taskType: "straighten_batch" };
+    const task = this.taskSnapshot(
+      taskId,
+      catalogId,
+      profileId,
+      "running",
+      "straightening",
+      0,
+      undefined,
+      "straighten_batch",
+    );
+    this.emitTask("task.progress", task);
+    void (async () => {
+      let done = 0;
+      for (const fileId of fileIds) {
+        if (this.active?.cancel) break;
+        try {
+          await this.straightenFile(profileId, catalogId, fileId, degrees);
+        } catch {
+          /* continue */
+        }
+        done += 1;
+        this.emitTask(
+          "task.progress",
+          this.taskSnapshot(
+            taskId,
+            catalogId,
+            profileId,
+            "running",
+            "straightening",
+            done / Math.max(1, fileIds.length),
+            `${done}/${fileIds.length}`,
+            "straighten_batch",
+          ),
+        );
+      }
+      this.emitTask(
+        "task.finished",
+        this.taskSnapshot(
+          taskId,
+          catalogId,
+          profileId,
+          this.active?.cancel ? "cancelled" : "done",
+          "finished",
+          1,
+          JSON.stringify({ count: done, degrees }),
+          "straighten_batch",
+        ),
+      );
+      if (this.active?.taskId === taskId) this.active = null;
+    })();
+    return task;
+  }
+
+  getCharacterSheets(profileId: string, personId: string): CharacterSheet[] {
+    return listCharacterSheets(this.getOverlayDb(profileId), personId);
+  }
+
+  addCharacterSheet(profileId: string, personId: string, label: string, era?: string | null) {
+    return createCharacterSheet(this.getOverlayDb(profileId), personId, label, era);
+  }
+
+  patchCharacterSheet(
+    profileId: string,
+    sheetId: string,
+    patch: Partial<Pick<CharacterSheet, "label" | "era" | "active" | "slots">>,
+  ) {
+    return updateCharacterSheet(this.getOverlayDb(profileId), sheetId, patch);
+  }
+
+  async buildCharacterSheetSlots(profileId: string, catalogId: string, personId: string, sheetId: string) {
+    const overlay = this.getOverlayDb(profileId);
+    const sheet = overlay
+      .prepare(`SELECT slots_json FROM character_sheet WHERE id = ?`)
+      .get(sheetId) as { slots_json: string } | undefined;
+    if (!sheet) return null;
+    const slots = autoFillSlots(
+      overlay,
+      this.getCatalogDb(catalogId),
+      personId,
+      JSON.parse(sheet.slots_json),
+    );
+    return updateCharacterSheet(overlay, sheetId, { slots });
+  }
+
+  async exportCharacterSheet(profileId: string, catalogId: string, sheetId: string) {
+    const overlay = this.getOverlayDb(profileId);
+    const row = overlay
+      .prepare(
+        `SELECT id, person_id, label, era, active, slots_json, created_at FROM character_sheet WHERE id = ?`,
+      )
+      .get(sheetId) as
+      | {
+          id: string;
+          person_id: string;
+          label: string;
+          era: string | null;
+          active: number;
+          slots_json: string;
+          created_at: number;
+        }
+      | undefined;
+    if (!row) throw Object.assign(new Error("not_found"), { code: "not_found" });
+    const info = this.catalogInfo(catalogId);
+    if (!info) throw Object.assign(new Error("not_found"), { code: "not_found" });
+    const sheet: CharacterSheet = {
+      id: row.id,
+      personId: row.person_id,
+      label: row.label,
+      era: row.era,
+      active: !!row.active,
+      slots: JSON.parse(row.slots_json),
+      createdAt: row.created_at,
+    };
+    const out = await exportCharacterSheetPng({
+      overlay,
+      catalogDb: this.getCatalogDb(catalogId),
+      rootPath: info.rootPath,
+      dataDir: this.dataDir,
+      profileId,
+      sheet,
+    });
+    return { path: out };
+  }
+
   private audit(
     catalogId: string,
     profileId: string,
@@ -848,6 +1967,17 @@ export class CatalogService {
     }
   }
 
+  mediaRootForCatalog(catalogId: string): string | null {
+    const info = this.catalogInfo(catalogId);
+    if (!info) return null;
+    return resolveCatalogMediaRoot(
+      this.dataDir,
+      catalogId,
+      info.rootPath,
+      this.getMeta(catalogId, "media_root"),
+    );
+  }
+
   resolveMediaPath(
     catalogId: string,
     fileId: string,
@@ -866,7 +1996,8 @@ export class CatalogService {
       if (fs.existsSync(thumb)) return { path: thumb, contentType: "image/jpeg" };
       if (variant === "thumb") return null;
     }
-    const abs = path.join(info.rootPath, row.relative_path);
+    const mediaRoot = this.mediaRootForCatalog(catalogId) ?? info.rootPath;
+    const abs = path.join(mediaRoot, row.relative_path);
     if (!fs.existsSync(abs)) return null;
     return { path: abs, contentType: guessContentType(row.name) };
   }
@@ -941,12 +2072,13 @@ export class CatalogService {
     phase: string,
     progress?: number,
     message?: string,
+    type: TaskProgress["type"] = "source_scan",
   ): TaskProgress {
     return {
       id,
       profileId,
       track: "catalogue",
-      type: "source_scan",
+      type,
       state,
       phase,
       progress,
@@ -957,6 +2089,10 @@ export class CatalogService {
 
   private emitTask(type: "task.progress" | "task.finished", task: TaskProgress): void {
     this.onEvent({ type, task });
+    this.recentTasks = [
+      task,
+      ...this.recentTasks.filter((t) => t.id !== task.id),
+    ].slice(0, 40);
   }
 }
 
@@ -973,7 +2109,10 @@ function guessContentType(name: string): string {
     case ".webp":
       return "image/webp";
     case ".mp4":
+    case ".m4v":
       return "video/mp4";
+    case ".webm":
+      return "video/webm";
     case ".mov":
       return "video/quicktime";
     case ".mp3":

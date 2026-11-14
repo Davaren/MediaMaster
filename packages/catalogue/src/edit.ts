@@ -4,6 +4,7 @@ import sharp from "sharp";
 import {
   editHasChanges,
   emptyEditDocument,
+  normalizeEditDocument,
   type EditDocument,
   type ExportMode,
 } from "@mediamaster/shared";
@@ -24,7 +25,7 @@ export function getEditProject(overlay: CatalogDb, fileId: string): {
     return { document: emptyEditDocument(), revision: 0, hasEdits: false };
   }
   return {
-    document: JSON.parse(row.document_json) as EditDocument,
+    document: normalizeEditDocument(JSON.parse(row.document_json)),
     revision: row.revision,
     hasEdits: !!row.has_edits,
   };
@@ -85,17 +86,100 @@ export async function renderEdit(
   if (document.flipH) pipeline = pipeline.flop();
   if (document.flipV) pipeline = pipeline.flip();
 
-  const { brightness, contrast, saturation } = document.adjustments;
-  if (brightness || contrast || saturation) {
+  const brightness = document.adjustments.brightness ?? 0;
+  const contrast = document.adjustments.contrast ?? 0;
+  const saturation = document.adjustments.saturation ?? 0;
+  const hue = document.adjustments.hue ?? 0;
+  if (brightness || contrast || saturation || hue) {
     pipeline = pipeline.modulate({
       brightness: 1 + brightness,
       saturation: 1 + saturation,
+      hue: hue ? hue * 180 : undefined,
     });
     if (contrast) {
-      // approximate contrast via linear
       const factor = 1 + contrast;
       pipeline = pipeline.linear(factor, -(128 * (factor - 1)));
     }
+  }
+  for (const layer of document.layers ?? []) {
+    if (!layer.visible) continue;
+    const amount =
+      layer.opacity *
+      (layer.type === "adjustment" && "amount" in layer && typeof layer.amount === "number"
+        ? layer.amount
+        : 1);
+    if (layer.type === "adjustment") {
+      switch (layer.adjustment) {
+        case "bw":
+          pipeline = pipeline.greyscale();
+          break;
+        case "sepia":
+          pipeline = pipeline.tint({ r: 112, g: 66, b: 20 });
+          break;
+        case "invert":
+          pipeline = pipeline.negate();
+          break;
+        case "posterize":
+          pipeline = pipeline.modulate({ brightness: 1, saturation: 1 - amount * 0.5 });
+          break;
+        case "brightness":
+        case "contrast":
+        case "saturation":
+        case "hue":
+          /* covered by flat adjustments block */
+          break;
+        default:
+          break;
+      }
+    }
+    if (layer.type === "effect") {
+      switch (layer.effect) {
+        case "blurGaussian":
+        case "blurBox":
+        case "softPortrait":
+          pipeline = pipeline.blur(Math.max(0.3, amount * 6));
+          break;
+        case "blurMotion":
+          pipeline = pipeline.blur(Math.max(0.5, amount * 8));
+          break;
+        case "sharpen":
+        case "unsharp":
+          pipeline = pipeline.sharpen({ sigma: 0.5 + amount, m1: 1, m2: 0.5 + amount });
+          break;
+        case "median":
+          pipeline = pipeline.median(Math.min(5, Math.max(1, Math.round(amount * 3))));
+          break;
+        case "pixelate":
+          pipeline = pipeline.median(3).blur(1 + amount * 3);
+          break;
+        case "edge":
+        case "emboss":
+        case "outline":
+          pipeline = pipeline.convolve({
+            width: 3,
+            height: 3,
+            kernel: layer.effect === "emboss" ? [-2, -1, 0, -1, 1, 1, 0, 1, 2] : [0, -1, 0, -1, 4, -1, 0, -1, 0],
+          });
+          break;
+        case "noise":
+          pipeline = pipeline.modulate({ brightness: 1 + amount * 0.05 });
+          break;
+        case "vignette":
+          /* approximated in client; export leaves unchanged */
+          break;
+        default:
+          break;
+      }
+    }
+  }
+  if (document.canvasWidth && document.canvasHeight) {
+    pipeline = pipeline.resize(document.canvasWidth, document.canvasHeight, {
+      fit: "contain",
+      background: { r: 0, g: 0, b: 0, alpha: 0 },
+    });
+  }
+  if (document.resizeWidth && document.resizeHeight) {
+    pipeline = pipeline.resize(document.resizeWidth, document.resizeHeight, { fit: "fill" });
   }
 
   fs.mkdirSync(path.dirname(outPath), { recursive: true });

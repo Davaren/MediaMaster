@@ -30,6 +30,18 @@ const VIDEO = new Set([
   ".m2ts",
 ]);
 
+/** Containers a browser <video> element can play directly. */
+const BROWSER_VIDEO = new Set([".mp4", ".m4v", ".mov", ".webm"]);
+
+/**
+ * AVI, MKV, WMV, and MPEG transport streams are indexed, but browsers will not
+ * decode them. Playback serves an H.264 MP4 proxy instead.
+ */
+export function needsPlaybackTranscode(name: string): boolean {
+  const ext = extensionOf(name);
+  return VIDEO.has(ext) && !BROWSER_VIDEO.has(ext);
+}
+
 const AUDIO = new Set([".mp3", ".m4a", ".aac", ".flac", ".wav", ".ogg", ".aiff", ".aif"]);
 
 const RAW = new Set([".dng", ".cr2", ".cr3", ".nef", ".arw"]);

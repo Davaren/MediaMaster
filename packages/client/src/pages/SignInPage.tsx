@@ -44,7 +44,7 @@ export function SignInPage() {
                 className="btn primary"
                 style={{ display: "block", width: "100%", marginBottom: "0.5rem" }}
                 onClick={() =>
-                  void clientApi.startAuth(p.id).then((r) => {
+                  void clientApi.startAuth(p.id, window.location.origin).then((r) => {
                     window.location.href = r.authorizeUrl;
                   })
                 }

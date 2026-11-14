@@ -1,0 +1,93 @@
+import path from "node:path";
+import { extensionOf, kindFromExtension } from "@mediamaster/shared";
+
+export type BackupMediaSource = "camera" | "messages" | "music";
+
+export function normalizeBackupPath(relativePath: string): string {
+  return relativePath.replace(/\\/g, "/").replace(/^\/+/, "");
+}
+
+/** True when the path is under cache or thumbnail dirs we never index. */
+export function isSkippedBackupMediaPath(relativePath: string): boolean {
+  const p = `/${normalizeBackupPath(relativePath).toLowerCase()}/`;
+  return p.includes("/cache/") || p.includes("/.thumbnails/") || p.includes("/thumbnails/");
+}
+
+export function isBackupMusicPath(relativePath: string): boolean {
+  const normalized = normalizeBackupPath(relativePath).toLowerCase();
+  const kind = kindFromExtension(extensionOf(path.basename(normalized)));
+  if (kind !== "audio") return false;
+  return (
+    normalized.includes("itunes_control/music/") ||
+    normalized.includes("musiclibrary/") ||
+    /(?:^|[/])music[/]/.test(normalized) ||
+    normalized.includes("media/audio/") ||
+    (normalized.includes("android/media/") && normalized.includes("/audio/"))
+  );
+}
+
+export function isBackupMessagePath(relativePath: string): boolean {
+  const p = normalizeBackupPath(relativePath).toLowerCase();
+  return (
+    p.includes("library/sms/attachments/") ||
+    p.includes("/mms/") ||
+    p.includes("/sms/") ||
+    p.includes("mmssms.db") ||
+    p.includes("telephony") ||
+    p.includes("/bugle/") ||
+    p.includes("com.google.android.apps.messaging") ||
+    p.includes("com.samsung.android.messaging") ||
+    (p.includes("/attachments/") && (p.includes("sms") || p.includes("mms") || p.includes("message")))
+  );
+}
+
+/**
+ * Classify Android / Smart Switch / extracted-.ab media for the library.
+ * Non-message, non-music media with a supported extension is camera
+ * (covers Screenshots, Downloads, DCIM, and similar).
+ * Returns null when the file should not enter the library.
+ */
+export function classifyAndroidMediaPath(relativePath: string): BackupMediaSource | null {
+  if (isSkippedBackupMediaPath(relativePath)) return null;
+  const name = path.basename(relativePath);
+  const ext = extensionOf(name);
+  const kind = kindFromExtension(ext);
+  if (!kind) return null;
+  if (isBackupMessagePath(relativePath)) return "messages";
+  if (isBackupMusicPath(relativePath)) return "music";
+  return "camera";
+}
+
+/**
+ * Classify iOS manifest media. Only camera roll / DCIM, SMS attachments, and music
+ * enter the library. Everything else returns null (app sandboxes stay out).
+ */
+export function classifyIosMediaSource(
+  domain: string,
+  relativePath: string,
+): BackupMediaSource | null {
+  const d = domain.toLowerCase();
+  const p = normalizeBackupPath(relativePath).toLowerCase();
+  const ext = extensionOf(path.basename(relativePath));
+  if (!kindFromExtension(ext)) return null;
+
+  if (
+    d === "camerarolldomain" ||
+    d === "mediadomain" ||
+    p.startsWith("media/dcim/") ||
+    d.includes("cameraroll")
+  ) {
+    if (p.includes("library/sms/attachments/")) return "messages";
+    if (isBackupMusicPath(relativePath)) return "music";
+    return "camera";
+  }
+  if (p.includes("library/sms/attachments/") || d.includes("sms")) return "messages";
+  if (
+    p.startsWith("itunes_control/music/") ||
+    p.startsWith("musiclibrary/") ||
+    isBackupMusicPath(relativePath)
+  ) {
+    return "music";
+  }
+  return null;
+}

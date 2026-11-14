@@ -1,11 +1,16 @@
-import { NavLink, Route, Routes } from "react-router-dom";
+import { NavLink, Route, Routes, useLocation } from "react-router-dom";
+import { useEffect, useState } from "react";
 import { useApp } from "./state";
+import { AssistantPage } from "./pages/AssistantPage";
 import { BrowsePage } from "./pages/BrowsePage";
 import { EditorPage } from "./pages/EditorPage";
+import { GeneratePage } from "./pages/GeneratePage";
+import { PeoplePage } from "./pages/PeoplePage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { SignInPage } from "./pages/SignInPage";
 import { TasksPage } from "./pages/TasksPage";
 import { ToolsPage } from "./pages/ToolsPage";
+import { LibraryAssistant } from "./components/LibraryAssistant";
 import { clientApi } from "./api";
 
 export function App() {
@@ -20,6 +25,36 @@ export function App() {
     messages,
     error,
   } = useApp();
+  const location = useLocation();
+  const [assistantOpen, setAssistantOpen] = useState(false);
+  const onAssistantPage = location.pathname.startsWith("/assistant");
+
+  useEffect(() => {
+    function onKey(e: KeyboardEvent) {
+      if ((e.ctrlKey || e.metaKey) && e.key === "/") {
+        e.preventDefault();
+        if (onAssistantPage) {
+          document.getElementById("assistant-input")?.focus();
+          return;
+        }
+        setAssistantOpen((open) => !open);
+      } else if (e.key === "Escape") {
+        setAssistantOpen(false);
+      }
+    }
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onAssistantPage]);
+
+  useEffect(() => {
+    if (!assistantOpen) return;
+    const timer = window.setTimeout(() => document.getElementById("assistant-input")?.focus(), 40);
+    return () => window.clearTimeout(timer);
+  }, [assistantOpen]);
+
+  useEffect(() => {
+    if (onAssistantPage) setAssistantOpen(false);
+  }, [onAssistantPage]);
 
   return (
     <div className="app-shell">
@@ -34,6 +69,15 @@ export function App() {
         <NavLink to="/browse" className={({ isActive }) => (isActive ? "active" : "")}>
           {messages.browse}
         </NavLink>
+        <NavLink to="/people" className={({ isActive }) => (isActive ? "active" : "")}>
+          {messages.people}
+        </NavLink>
+        <NavLink to="/assistant" className={({ isActive }) => (isActive ? "active" : "")}>
+          {messages.assistant}
+        </NavLink>
+        <NavLink to="/generate" className={({ isActive }) => (isActive ? "active" : "")}>
+          Generate
+        </NavLink>
         <NavLink to="/tools/duplicates" className={({ isActive }) => (isActive ? "active" : "")}>
           {messages.tools}
         </NavLink>
@@ -46,6 +90,9 @@ export function App() {
         <NavLink to="/signin" className={({ isActive }) => (isActive ? "active" : "")}>
           {messages.signIn}
         </NavLink>
+        <button type="button" className="btn rail-assistant" onClick={() => setAssistantOpen(true)}>
+          Ask assistant
+        </button>
         <div className="account-slot">
           <div>{session?.account?.displayName || session?.account?.email || messages.localDefaultProfile}</div>
           <div>
@@ -56,7 +103,7 @@ export function App() {
               type="button"
               className="btn"
               style={{ marginTop: "0.5rem" }}
-              onClick={() => void clientApi.signOut().then(() => location.reload())}
+              onClick={() => void clientApi.signOut().then(() => window.location.reload())}
             >
               {messages.signOut}
             </button>
@@ -73,6 +120,9 @@ export function App() {
           <Route path="/browse/archived" element={<BrowsePage />} />
           <Route path="/browse/recently-deleted" element={<BrowsePage />} />
           <Route path="/tools/:tool" element={<ToolsPage />} />
+          <Route path="/people" element={<PeoplePage />} />
+          <Route path="/assistant" element={<AssistantPage />} />
+          <Route path="/generate" element={<GeneratePage />} />
           <Route path="/editor/:itemId" element={<EditorPage />} />
           <Route path="/editor" element={<EditorPage />} />
           <Route path="/settings/:section" element={<SettingsPage />} />
@@ -132,6 +182,43 @@ export function App() {
           </button>
         </div>
       </footer>
+      {assistantOpen && !onAssistantPage ? (
+        <div className="assistant-drawer" role="dialog" aria-label="Assistant">
+          <button
+            type="button"
+            className="assistant-drawer-backdrop"
+            aria-label="Close assistant"
+            onClick={() => setAssistantOpen(false)}
+          />
+          <div className="assistant-drawer-panel">
+            <div className="assistant-drawer-header">
+              <div className="assistant-drawer-header-main">
+                <h2>Assistant</h2>
+                <p className="assistant-drawer-context">{location.pathname}</p>
+              </div>
+              <button type="button" className="btn" onClick={() => setAssistantOpen(false)}>
+                Close
+              </button>
+            </div>
+            <LibraryAssistant variant="drawer" contextLabel={location.pathname} />
+          </div>
+        </div>
+      ) : null}
+      {onAssistantPage ? null : (
+        <button
+          type="button"
+          className="assistant-fab"
+          aria-label="Open assistant"
+          onClick={() => setAssistantOpen(true)}
+        >
+          <svg viewBox="0 0 24 24" aria-hidden>
+            <path
+              d="M12 3l1.4 4.3H18l-3.6 2.6 1.4 4.3L12 11.6 8.2 14.2l1.4-4.3L6 7.3h4.6L12 3z"
+              fill="currentColor"
+            />
+          </svg>
+        </button>
+      )}
     </div>
   );
 }

@@ -27,3 +27,23 @@ test("discoverFolder inserts discover-ready rows", async () => {
   assert.equal(count, 2);
   db.close();
 });
+
+test("discoverFolder does not follow a directory junction", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "mm-scan-"));
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), "mm-outside-"));
+  const data = fs.mkdtempSync(path.join(os.tmpdir(), "mm-data-"));
+  fs.writeFileSync(path.join(outside, "secret.jpg"), Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
+  fs.symlinkSync(outside, path.join(root, "linked"), "junction");
+  fs.writeFileSync(path.join(root, "keep.jpg"), Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
+
+  const db = openCatalogDb(data, "cat2");
+  const result = await discoverFolder(db, root, undefined, {
+    onProgress: () => undefined,
+    shouldCancel: () => false,
+    isPaused: () => false,
+  });
+  assert.equal(result.seen, 1);
+  const names = db.prepare(`SELECT name FROM file`).all() as { name: string }[];
+  assert.deepEqual(names.map((n) => n.name), ["keep.jpg"]);
+  db.close();
+});
