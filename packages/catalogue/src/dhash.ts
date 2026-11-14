@@ -1,9 +1,12 @@
+import path from "node:path";
 import sharp from "sharp";
+import { openImageForSharp } from "./imageDecode.js";
 
 /** 64-bit difference hash for photo similarity (spec §10). */
 export async function computeDHash(absPath: string): Promise<string | null> {
   try {
-    const raw = await sharp(absPath, { failOn: "none" })
+    const source = await openImageForSharp(absPath, path.extname(absPath));
+    const raw = await sharp(source, { failOn: "none" })
       .greyscale()
       .resize(9, 8, { fit: "fill" })
       .raw()

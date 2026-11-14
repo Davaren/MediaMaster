@@ -251,8 +251,20 @@ export const clientApi = {
       method: "POST",
       body: JSON.stringify({ action: "delete", id }),
     }),
-  reviewFaces: (_filter?: string) =>
-    api<{ faces: Array<{ id: string; fileId: string; status: string }> }>("/api/review/faces"),
+  reviewFaces: (filter = "unassigned") =>
+    api<{ faces: Array<{ id: string; fileId: string; status: string; personId: string | null }> }>(
+      `/api/review/faces?filter=${encodeURIComponent(filter)}`,
+    ),
+  assignFacePerson: (faceId: string, personId: string) =>
+    api<{ ok: boolean }>(`/api/faces/${encodeURIComponent(faceId)}/assign`, {
+      method: "POST",
+      body: JSON.stringify({ personId }),
+    }),
+  rejectFacePerson: (faceId: string, personId: string) =>
+    api<{ ok: boolean }>(`/api/faces/${encodeURIComponent(faceId)}/reject`, {
+      method: "POST",
+      body: JSON.stringify({ personId }),
+    }),
   embedItems: (fileIds: string[], writeGps = false) =>
     api<{ results: Array<{ id: string; ok: boolean; message?: string }> }>("/api/items/embed", {
       method: "POST",
@@ -279,7 +291,26 @@ export const clientApi = {
       body: JSON.stringify({ resume }),
     }),
   phoneBrowser: (locationId: string) =>
-    api<{ categories: Record<string, boolean> }>(`/api/locations/${locationId}/phone-browser`),
+    api<{
+      categories: Array<{ id: string; available: boolean; reason?: string }>;
+      counts: { camera: number; messages: number; music: number };
+    }>(`/api/locations/${locationId}/phone-browser`),
+  phoneCategory: (locationId: string, category: string, search?: string) =>
+    api<{ items: Array<{ id: string; title: string; subtitle?: string; dateMs?: number | null }> }>(
+      `/api/locations/${locationId}/phone/${category}${search ? `?search=${encodeURIComponent(search)}` : ""}`,
+    ),
+  phoneChatMessages: (locationId: string, chatId: string) =>
+    api<{ items: Array<{ id: string; title: string; subtitle?: string; dateMs?: number | null }> }>(
+      `/api/locations/${locationId}/phone/messages/chats/${encodeURIComponent(chatId)}`,
+    ),
+  phoneAppChats: (locationId: string, app: "whatsapp" | "telegram") =>
+    api<{ items: Array<{ id: string; title: string; subtitle?: string }> }>(
+      `/api/locations/${locationId}/phone/apps/${app}/chats`,
+    ),
+  phoneAppFiles: (locationId: string, appId: string, subpath?: string) =>
+    api<{ items: Array<{ id: string; title: string; subtitle?: string }> }>(
+      `/api/locations/${locationId}/phone/apps/${encodeURIComponent(appId)}/files${subpath ? `?path=${encodeURIComponent(subpath)}` : ""}`,
+    ),
   scanDuplicatesFull: (body: {
     locationId: string;
     similar?: boolean;
@@ -406,6 +437,40 @@ export const clientApi = {
     ),
   tagSuggest: (prefix = "") =>
     api<{ tags: string[] }>(`/api/tags/suggest?prefix=${encodeURIComponent(prefix)}`),
+  createStack: (fileIds: string[]) =>
+    api<{ stack: { id: string; coverFileId: string | null; fileIds: string[] } }>("/api/stacks", {
+      method: "POST",
+      body: JSON.stringify({ fileIds }),
+    }),
+  getStack: (stackId: string) =>
+    api<{ stack: { id: string; coverFileId: string | null; fileIds: string[] } }>(
+      `/api/stacks/${encodeURIComponent(stackId)}`,
+    ),
+  setStackCover: (stackId: string, coverFileId: string) =>
+    api<{ ok: boolean }>(`/api/stacks/${encodeURIComponent(stackId)}/cover`, {
+      method: "POST",
+      body: JSON.stringify({ coverFileId }),
+    }),
+  addToStack: (stackId: string, fileIds: string[]) =>
+    api<{ ok: boolean }>(`/api/stacks/${encodeURIComponent(stackId)}/add`, {
+      method: "POST",
+      body: JSON.stringify({ fileIds }),
+    }),
+  removeFromStack: (stackId: string, fileIds: string[]) =>
+    api<{ ok: boolean }>(`/api/stacks/${encodeURIComponent(stackId)}/remove`, {
+      method: "POST",
+      body: JSON.stringify({ fileIds }),
+    }),
+  dissolveStack: (stackId: string) =>
+    api<{ ok: boolean }>(`/api/stacks/${encodeURIComponent(stackId)}/dissolve`, {
+      method: "POST",
+      body: "{}",
+    }),
+  catalogRestore: (path: string, confirm: boolean) =>
+    api<{ ok: boolean }>("/api/catalog/restore", {
+      method: "POST",
+      body: JSON.stringify({ path, confirm }),
+    }),
   getRestore: () => api<SessionRestoreState>("/api/session/restore"),
   saveRestore: (body: {
     browseTarget?: string;

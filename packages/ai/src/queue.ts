@@ -94,6 +94,28 @@ export class AiQueue {
     return task;
   }
 
+  private async resolveOriginalPath(catalogId: string, fileId: string): Promise<string | null> {
+    const catalogueUrl = process.env.MEDIAMASTER_CATALOGUE_URL;
+    const token = process.env.MEDIAMASTER_INTERNAL_TOKEN || "";
+    if (!catalogueUrl) return null;
+    try {
+      const r = await fetch(`${catalogueUrl.replace(/\/$/, "")}/files/resolve-paths`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-internal-token": token,
+        },
+        body: JSON.stringify({ catalogId, fileIds: [fileId] }),
+      });
+      if (!r.ok) return null;
+      const body = (await r.json()) as { paths?: Record<string, string | null> };
+      const resolved = body.paths?.[fileId];
+      return typeof resolved === "string" && resolved.length ? resolved : null;
+    } catch {
+      return null;
+    }
+  }
+
   private async runFacePass(opts: AnalyzeOptions): Promise<void> {
     const { detectFacesForPhoto } = await import("./faces.js");
     const modelsDir =
@@ -105,9 +127,10 @@ export class AiQueue {
     const faces = [];
     for (const fileId of fileIds.slice(0, 40)) {
       if (fileId === "_batch_placeholder") continue;
+      const absPath = opts.catalogId ? await this.resolveOriginalPath(opts.catalogId, fileId) : null;
       const detected = await detectFacesForPhoto(
         fileId,
-        null,
+        absPath,
         modelsDir,
         opts.faceTier ?? "essential",
       );

@@ -1,6 +1,76 @@
 import { useEffect, useState } from "react";
+import type { LocationSummary } from "@mediamaster/shared/browser";
 import { useApp } from "../state";
 import { clientApi } from "../api";
+
+function UnlockBackupPanel({
+  locationId,
+  locations,
+  onMessage,
+  onError,
+}: {
+  locationId: string;
+  locations: LocationSummary[];
+  onMessage: (m: string) => void;
+  onError: (m: string) => void;
+}) {
+  const [password, setPassword] = useState("");
+  const [remember, setRemember] = useState(true);
+  const loc = locations.find((l) => l.id === locationId);
+  if (!loc || loc.kind !== "backup") return null;
+  return (
+    <section className="panel" style={{ marginBottom: "1rem" }}>
+      <h2 style={{ fontSize: "1rem" }}>Unlock backup</h2>
+      <p style={{ fontSize: "0.85rem", color: "var(--muted)" }}>
+        {loc.locked
+          ? "This backup is locked. Enter the password to decrypt and index media."
+          : "Backup is unlocked. You can re-enter a password if extract needs it."}
+      </p>
+      <label>Password</label>
+      <input
+        type="password"
+        value={password}
+        onChange={(e) => setPassword(e.target.value)}
+        autoComplete="off"
+      />
+      <label style={{ display: "flex", gap: 8, alignItems: "center" }}>
+        <input type="checkbox" checked={remember} onChange={(e) => setRemember(e.target.checked)} />
+        Remember password (encrypted on this computer)
+      </label>
+      <div className="toolbar">
+        <button
+          type="button"
+          className="btn primary"
+          disabled={!password.trim()}
+          onClick={() =>
+            void clientApi
+              .unlockBackup(locationId, password, remember)
+              .then((r) => {
+                if (!r.ok) onError("Password did not unlock this backup");
+                else onMessage(r.task ? `Unlocked — scan ${r.task.id}` : "Unlocked");
+                setPassword("");
+              })
+              .catch((e: Error) => onError(e.message))
+          }
+        >
+          Unlock
+        </button>
+        <button
+          type="button"
+          className="btn"
+          onClick={() =>
+            void clientApi
+              .bruteUnlock(locationId, false)
+              .then((r) => onMessage(`Brute-force started: ${r.task.id}`))
+              .catch((e: Error) => onError(e.message))
+          }
+        >
+          Brute-force unlock
+        </button>
+      </div>
+    </section>
+  );
+}
 
 export function ToolsPage() {
   const { locations } = useApp();
@@ -43,6 +113,13 @@ export function ToolsPage() {
       </div>
       {err ? <p style={{ color: "var(--danger)" }}>{err}</p> : null}
       {msg ? <p style={{ color: "var(--ok)" }}>{msg}</p> : null}
+
+      <UnlockBackupPanel
+        locationId={loc}
+        locations={locations}
+        onMessage={setMsg}
+        onError={setErr}
+      />
 
       <section className="panel" style={{ marginBottom: "1rem" }}>
         <h2 style={{ fontSize: "1rem" }}>Repair scan</h2>

@@ -7,7 +7,13 @@ Capacitor shell for the spec §20 device gallery subset.
 ```bash
 npm run build -w @mediamaster/mobile    # typecheck
 npm run typecheck -w @mediamaster/mobile
+npm run test -w @mediamaster/mobile     # fixture library + settings persistence
 ```
+
+## Device photo library (Phase 11)
+
+- **Windows / dev:** set `MEDIAMASTER_DEVICE_LIBRARY` to a folder of JPEG/PNG files. The mobile package uses the fixture `PhotoLibrary` adapter to list and thumbnail those files without Capacitor.
+- **Device builds:** the default adapter is a Capacitor stub until native Media/Photos plugins are linked. A pass on a real phone or tablet is still required to validate permissions and performance.
 
 ## Usage
 

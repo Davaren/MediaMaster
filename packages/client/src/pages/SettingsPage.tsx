@@ -21,7 +21,7 @@ export function SettingsPage() {
   const [passwordMsg, setPasswordMsg] = useState<string | null>(null);
   const [theme, setTheme] = useState<"system" | "light" | "dark">("system");
   const [libraryFlags, setLibraryFlags] = useState({
-    hideLiveCompanions: false,
+    hideLiveCompanions: true,
     scanOnLoad: false,
     embedOnSave: false,
     writeGps: false,
@@ -109,7 +109,7 @@ export function SettingsPage() {
       .then((s) => {
         if (s.theme === "light" || s.theme === "dark" || s.theme === "system") setTheme(s.theme);
         setLibraryFlags({
-          hideLiveCompanions: !!s.hideLiveCompanions,
+          hideLiveCompanions: s.hideLiveCompanions !== false,
           scanOnLoad: !!s.scanOnLoad,
           embedOnSave: !!s.embedOnSave,
           writeGps: !!s.writeGps,
@@ -258,6 +258,27 @@ export function SettingsPage() {
             }
           >
             Backup catalogs
+          </button>
+          <button
+            type="button"
+            className="btn"
+            onClick={() => {
+              const path = prompt("Path to catalog backup directory");
+              if (!path) return;
+              if (
+                !confirm(
+                  "Restore will replace catalog and overlay databases. Media files stay where they are. Re-enter secrets after restore. Continue?",
+                )
+              ) {
+                return;
+              }
+              void clientApi
+                .catalogRestore(path, true)
+                .then(() => setMsg(`Restored catalogs from ${path}. Sign in secrets must be re-entered.`))
+                .catch((e: Error) => setMsg(e.message));
+            }}
+          >
+            Restore catalogs
           </button>
         </div>
       </section>

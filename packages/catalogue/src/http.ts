@@ -241,9 +241,11 @@ export function createCatalogueServer(
           return;
         }
         let cacheControl: string | undefined;
+        const videoCodec =
+          media && "videoCodec" in media ? (media.videoCodec as string | null | undefined) : null;
         if (
           (variant === "original" || variant === "edited") &&
-          needsPlaybackTranscode(media.path)
+          needsPlaybackTranscode(media.path, videoCodec)
         ) {
           req.socket?.setTimeout(0);
           let closed = false;
@@ -373,6 +375,63 @@ export function createCatalogueServer(
         service.setPriority(body.ids ?? []);
         send(res, 200, { ok: true });
         return;
+      }
+
+      // Stacks
+      if (pathname.startsWith("/stacks")) {
+        const body = req.method === "GET" ? {} : ((await readJson(req)) as Record<string, unknown>);
+        const profileId = String(
+          (body.profileId as string) || url.searchParams.get("profileId") || "",
+        );
+        if (!profileId) {
+          send(res, 400, apiError("invalid", "profileId required"));
+          return;
+        }
+        if (req.method === "POST" && pathname === "/stacks") {
+          send(res, 200, {
+            stack: service.createStack(profileId, (body.fileIds as string[]) || []),
+          });
+          return;
+        }
+        if (req.method === "GET" && pathname.startsWith("/stacks/")) {
+          const id = pathname.split("/")[2];
+          const stack = service.getStack(profileId, id);
+          if (!stack) {
+            send(res, 404, apiError("not_found", "Stack not found"));
+            return;
+          }
+          send(res, 200, { stack });
+          return;
+        }
+        if (req.method === "POST" && pathname.match(/^\/stacks\/[^/]+\/cover$/)) {
+          const id = pathname.split("/")[2];
+          service.setStackCover(profileId, id, String(body.coverFileId || ""));
+          send(res, 200, { ok: true });
+          return;
+        }
+        if (req.method === "POST" && pathname.match(/^\/stacks\/[^/]+\/add$/)) {
+          const id = pathname.split("/")[2];
+          service.addToStack(profileId, id, (body.fileIds as string[]) || []);
+          send(res, 200, { ok: true });
+          return;
+        }
+        if (req.method === "POST" && pathname.match(/^\/stacks\/[^/]+\/remove$/)) {
+          const id = pathname.split("/")[2];
+          service.removeFromStack(profileId, id, (body.fileIds as string[]) || []);
+          send(res, 200, { ok: true });
+          return;
+        }
+        if (req.method === "POST" && pathname.match(/^\/stacks\/[^/]+\/dissolve$/)) {
+          const id = pathname.split("/")[2];
+          service.dissolveStack(profileId, id);
+          send(res, 200, { ok: true });
+          return;
+        }
+        if (req.method === "DELETE" && pathname.startsWith("/stacks/")) {
+          service.dissolveStack(profileId, pathname.split("/")[2]);
+          send(res, 200, { ok: true });
+          return;
+        }
       }
 
       // Albums / collections / smart albums
@@ -843,6 +902,21 @@ export function createCatalogueServer(
         return;
       }
 
+      if (req.method === "POST" && pathname === "/files/resolve-paths") {
+        const body = (await readJson(req)) as { catalogId?: string; fileIds?: string[] };
+        if (!body.catalogId || !body.fileIds?.length) {
+          send(res, 400, apiError("invalid", "catalogId and fileIds required"));
+          return;
+        }
+        const paths: Record<string, string | null> = {};
+        for (const fileId of body.fileIds) {
+          const media = service.resolveMediaPath(body.catalogId, fileId, "original");
+          paths[fileId] = media?.path ?? null;
+        }
+        send(res, 200, { paths });
+        return;
+      }
+
       if (req.method === "POST" && pathname === "/faces/ingest") {
         const body = (await readJson(req)) as {
           catalogId?: string;
@@ -868,6 +942,60 @@ export function createCatalogueServer(
             body.faces || [],
           ),
         });
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/faces/assign") {
+        const body = (await readJson(req)) as {
+          profileId?: string;
+          faceId?: string;
+          personId?: string;
+        };
+        if (!body.profileId || !body.faceId || !body.personId) {
+          send(res, 400, apiError("invalid", "profileId, faceId, and personId required"));
+          return;
+        }
+        try {
+          service.assignFacePerson(body.profileId, body.faceId, body.personId);
+          send(res, 200, { ok: true });
+        } catch (e) {
+          const errCode = (e as { code?: string }).code;
+          const status = errCode === "not_found" ? 404 : 400;
+          const apiCode = errCode === "not_found" ? "not_found" : "invalid";
+          send(res, status, apiError(apiCode, e instanceof Error ? e.message : "assign failed"));
+        }
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/faces/reject") {
+        const body = (await readJson(req)) as {
+          profileId?: string;
+          faceId?: string;
+          personId?: string;
+        };
+        if (!body.profileId || !body.faceId || !body.personId) {
+          send(res, 400, apiError("invalid", "profileId, faceId, and personId required"));
+          return;
+        }
+        service.rejectFacePerson(body.profileId, body.faceId, body.personId);
+        send(res, 200, { ok: true });
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/faces/auto-assign") {
+        const body = (await readJson(req)) as {
+          profileId?: string;
+          assignments?: Array<{ faceId: string; personId: string }>;
+        };
+        if (!body.profileId) {
+          send(res, 400, apiError("invalid", "profileId required"));
+          return;
+        }
+        let assigned = 0;
+        for (const row of body.assignments || []) {
+          if (service.autoAssignFace(body.profileId, row.faceId, row.personId)) assigned += 1;
+        }
+        send(res, 200, { assigned, attempted: (body.assignments || []).length });
         return;
       }
 

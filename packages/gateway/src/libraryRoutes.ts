@@ -112,6 +112,71 @@ export async function handleLibraryRoutes(opts: {
     return true;
   }
 
+  // Stacks
+  if (pathname.startsWith("/api/stacks")) {
+    if (req.method === "POST" && pathname === "/api/stacks") {
+      if (!requireEditor(db, ctx.session, res)) return true;
+      const body = (await readJson(req)) as { fileIds?: string[] };
+      const r = await workers.catalogue("/stacks", {
+        method: "POST",
+        body: JSON.stringify({ profileId, fileIds: body.fileIds || [] }),
+      });
+      send(res, r.status, await r.json());
+      return true;
+    }
+    if (req.method === "GET" && pathname.startsWith("/api/stacks/")) {
+      const id = pathname.split("/")[3];
+      const r = await workers.catalogue(
+        `/stacks/${id}?profileId=${encodeURIComponent(profileId)}`,
+      );
+      send(res, r.status, await r.json());
+      return true;
+    }
+    if (req.method === "POST" && pathname.match(/^\/api\/stacks\/[^/]+\/cover$/)) {
+      if (!requireEditor(db, ctx.session, res)) return true;
+      const id = pathname.split("/")[3];
+      const body = (await readJson(req)) as { coverFileId?: string };
+      const r = await workers.catalogue(`/stacks/${id}/cover`, {
+        method: "POST",
+        body: JSON.stringify({ profileId, coverFileId: body.coverFileId }),
+      });
+      send(res, r.status, await r.json());
+      return true;
+    }
+    if (req.method === "POST" && pathname.match(/^\/api\/stacks\/[^/]+\/add$/)) {
+      if (!requireEditor(db, ctx.session, res)) return true;
+      const id = pathname.split("/")[3];
+      const body = (await readJson(req)) as { fileIds?: string[] };
+      const r = await workers.catalogue(`/stacks/${id}/add`, {
+        method: "POST",
+        body: JSON.stringify({ profileId, fileIds: body.fileIds || [] }),
+      });
+      send(res, r.status, await r.json());
+      return true;
+    }
+    if (req.method === "POST" && pathname.match(/^\/api\/stacks\/[^/]+\/remove$/)) {
+      if (!requireEditor(db, ctx.session, res)) return true;
+      const id = pathname.split("/")[3];
+      const body = (await readJson(req)) as { fileIds?: string[] };
+      const r = await workers.catalogue(`/stacks/${id}/remove`, {
+        method: "POST",
+        body: JSON.stringify({ profileId, fileIds: body.fileIds || [] }),
+      });
+      send(res, r.status, await r.json());
+      return true;
+    }
+    if (req.method === "POST" && pathname.match(/^\/api\/stacks\/[^/]+\/dissolve$/)) {
+      if (!requireEditor(db, ctx.session, res)) return true;
+      const id = pathname.split("/")[3];
+      const r = await workers.catalogue(`/stacks/${id}/dissolve`, {
+        method: "POST",
+        body: JSON.stringify({ profileId }),
+      });
+      send(res, r.status, await r.json());
+      return true;
+    }
+  }
+
   // Albums
   if (pathname.startsWith("/api/albums")) {
     if (req.method === "GET" && pathname === "/api/albums") {
@@ -621,6 +686,40 @@ export async function handleLibraryRoutes(opts: {
     const r = await workers.catalogue(`/people/${personId}/character-sheets`, {
       method: "POST",
       body: JSON.stringify({ profileId, catalogId, ...body }),
+    });
+    send(res, r.status, await r.json());
+    return true;
+  }
+
+  const faceAssignMatch = pathname.match(/^\/api\/faces\/([^/]+)\/assign$/);
+  if (req.method === "POST" && faceAssignMatch) {
+    if (!requireEditor(db, ctx.session, res)) return true;
+    const faceId = decodeURIComponent(faceAssignMatch[1]);
+    const body = (await readJson(req)) as { personId?: string };
+    if (!body.personId) {
+      send(res, 400, apiError("invalid", "personId required"));
+      return true;
+    }
+    const r = await workers.catalogue("/faces/assign", {
+      method: "POST",
+      body: JSON.stringify({ profileId, faceId, personId: body.personId }),
+    });
+    send(res, r.status, await r.json());
+    return true;
+  }
+
+  const faceRejectMatch = pathname.match(/^\/api\/faces\/([^/]+)\/reject$/);
+  if (req.method === "POST" && faceRejectMatch) {
+    if (!requireEditor(db, ctx.session, res)) return true;
+    const faceId = decodeURIComponent(faceRejectMatch[1]);
+    const body = (await readJson(req)) as { personId?: string };
+    if (!body.personId) {
+      send(res, 400, apiError("invalid", "personId required"));
+      return true;
+    }
+    const r = await workers.catalogue("/faces/reject", {
+      method: "POST",
+      body: JSON.stringify({ profileId, faceId, personId: body.personId }),
     });
     send(res, r.status, await r.json());
     return true;

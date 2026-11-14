@@ -3,28 +3,74 @@
  * Includes: device gallery browse, lightbox, reduced editor, duplicates, theme, light assistant.
  * Gated off: organize, repair, phone backup, People.
  */
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { MOBILE_ADJUSTMENTS, MOBILE_EDITOR_TOOLS, parseSearchHub } from "@mediamaster/shared";
 import type { EditDocument } from "@mediamaster/shared";
 import { emptyEditDocument } from "@mediamaster/shared";
+import { createPhotoLibrary, type PhotoLibrary, type PhotoLibraryItem } from "./photoLibrary.js";
+import {
+  readMobileUploadFlags,
+  writeMobileUploadFlags,
+  type MobileUploadFlags,
+} from "./mobileSettings.js";
 
-type DeviceItem = { id: string; name: string; uri: string };
+type DeviceItem = PhotoLibraryItem & { uri: string };
 
 const HIDDEN_ON_MOBILE = ["Organize", "Repair", "Phone backup", "People"];
 
+function loadUploadFlags(): MobileUploadFlags {
+  if (typeof localStorage === "undefined") return { autoUpload: false, unmeteredOnly: true };
+  return readMobileUploadFlags(localStorage);
+}
+
 export function MobileApp() {
+  const [photoLibrary] = useState<PhotoLibrary>(() => createPhotoLibrary());
+  const [permission, setPermission] = useState(() => photoLibrary.permissionState());
   const [theme, setTheme] = useState<"system" | "light" | "dark">("system");
   const [items, setItems] = useState<DeviceItem[]>([]);
   const [selected, setSelected] = useState<DeviceItem | null>(null);
   const [tab, setTab] = useState<"gallery" | "editor" | "duplicates" | "assistant" | "settings">("gallery");
   const [doc, setDoc] = useState<EditDocument>(emptyEditDocument());
-  const [autoUpload, setAutoUpload] = useState(false);
-  const [unmeteredOnly, setUnmeteredOnly] = useState(true);
+  const [autoUpload, setAutoUpload] = useState(() => loadUploadFlags().autoUpload);
+  const [unmeteredOnly, setUnmeteredOnly] = useState(() => loadUploadFlags().unmeteredOnly);
   const [dupMode, setDupMode] = useState<"exact" | "similar">("exact");
   const [assistantQuery, setAssistantQuery] = useState("");
   const [assistantChat, setAssistantChat] = useState<Array<{ role: "user" | "assistant"; text: string }>>([]);
+  const [galleryMsg, setGalleryMsg] = useState<string | null>(null);
 
   const empty = useMemo(() => items.length === 0, [items.length]);
+
+  useEffect(() => {
+    if (typeof localStorage === "undefined") return;
+    writeMobileUploadFlags({ autoUpload, unmeteredOnly }, localStorage);
+  }, [autoUpload, unmeteredOnly]);
+
+  useEffect(() => {
+    if (tab !== "gallery" || permission !== "granted") return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const list = await photoLibrary.list();
+        const withThumbs: DeviceItem[] = [];
+        for (const item of list) {
+          const uri = await photoLibrary.getThumbnail(item.id);
+          withThumbs.push({ ...item, uri });
+        }
+        if (!cancelled) setItems(withThumbs);
+      } catch (e) {
+        if (!cancelled) setGalleryMsg(e instanceof Error ? e.message : "Could not load library");
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [tab, permission, photoLibrary]);
+
+  async function requestLibraryAccess() {
+    const next = await photoLibrary.requestPermission();
+    setPermission(next);
+    if (next === "granted") setGalleryMsg(null);
+  }
 
   return (
     <div data-theme={theme === "system" ? undefined : theme} style={{ padding: 16, fontFamily: "system-ui" }}>
@@ -51,17 +97,19 @@ export function MobileApp() {
       {tab === "gallery" && (
         <section>
           <p>Device photo library. Grant library permission via Capacitor Media plugin when linked.</p>
-          <button
-            type="button"
-            onClick={() =>
-              setItems([
-                { id: "demo-1", name: "Sample.jpg", uri: "data:image/svg+xml," + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="120" height="120"><rect fill="#334" width="120" height="120"/></svg>') },
-              ])
-            }
-          >
-            Load demo item
-          </button>
-          {empty ? <p>No device items indexed yet.</p> : null}
+          {permission === "prompt" ? (
+            <button type="button" onClick={() => void requestLibraryAccess()}>
+              Allow photo library access
+            </button>
+          ) : null}
+          {permission === "denied" ? (
+            <p>
+              Photo library access is off. Enable it in system settings, or on Windows set{" "}
+              <code>MEDIAMASTER_DEVICE_LIBRARY</code> to a folder of sample images for development.
+            </p>
+          ) : null}
+          {galleryMsg ? <p style={{ color: "#c44" }}>{galleryMsg}</p> : null}
+          {permission === "granted" && empty ? <p>No device items indexed yet.</p> : null}
           <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 4, marginTop: 8 }}>
             {items.map((it) => (
               <button
@@ -211,7 +259,8 @@ export function MobileApp() {
             </select>
           </label>
           <label>
-            <input type="checkbox" checked={autoUpload} onChange={(e) => setAutoUpload(e.target.checked)} /> Auto-upload to host
+            <input type="checkbox" checked={autoUpload} onChange={(e) => setAutoUpload(e.target.checked)} /> Auto-upload
+            to host
           </label>
           <label>
             <input

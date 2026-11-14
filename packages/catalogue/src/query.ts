@@ -26,6 +26,7 @@ type FileRow = {
   camera: string | null;
   live_primary_id?: string | null;
   live_companion_id?: string | null;
+  video_codec?: string | null;
   place_country?: string | null;
   place_city?: string | null;
   backup_source?: string | null;
@@ -88,7 +89,7 @@ export function queryCatalog(
     .prepare(
       `SELECT id, relative_path, name, kind, size, mtime, width, height, duration, capture_time,
               missing, is_raw, has_thumb, file_gps_lat, file_gps_lon, camera,
-              live_primary_id, live_companion_id, place_country, place_city, backup_source,
+              live_primary_id, live_companion_id, video_codec, place_country, place_city, backup_source,
               origin_path, message_chat_id, message_id
        FROM file ${whereSql} ORDER BY ${order}`,
     )
@@ -129,8 +130,35 @@ export function queryCatalog(
   if (filter.hasGeo === false) {
     items = items.filter((i) => i.gpsLat == null || i.gpsLon == null);
   }
-  if (filter.hideLiveCompanions) {
+  // Default: hide motion companions so a Live Photo is one thumbnail.
+  if (filter.hideLiveCompanions !== false) {
     items = items.filter((i) => !i.isLiveCompanion);
+  }
+  // Default: one thumbnail per stack (the cover).
+  if (!filter.showStackMembers && overlayDb) {
+    const covers = new Map<string, string>();
+    for (const row of readAll<{ id: string; cover_file_id: string | null }>(
+      overlayDb,
+      `SELECT id, cover_file_id FROM stack`,
+    )) {
+      if (row.cover_file_id) {
+        covers.set(row.id, row.cover_file_id);
+        continue;
+      }
+      const first = overlayDb
+        .prepare(
+          `SELECT file_id FROM stack_item WHERE stack_id = ? ORDER BY sort_order, file_id LIMIT 1`,
+        )
+        .get(row.id) as { file_id: string } | undefined;
+      if (first) covers.set(row.id, first.file_id);
+    }
+    if (covers.size) {
+      items = items.filter((i) => {
+        if (!i.stackId) return true;
+        const cover = covers.get(i.stackId);
+        return !cover || cover === i.id;
+      });
+    }
   }
   if (filter.editedOnly) {
     items = items.filter((i) => i.hasEdits);
@@ -274,7 +302,7 @@ export function getItem(
     .prepare(
       `SELECT id, relative_path, name, kind, size, mtime, width, height, duration, capture_time,
               missing, is_raw, has_thumb, file_gps_lat, file_gps_lon, camera,
-              live_primary_id, live_companion_id, place_country, place_city, backup_source,
+              live_primary_id, live_companion_id, video_codec, place_country, place_city, backup_source,
               origin_path, message_chat_id, message_id
        FROM file WHERE id = ? AND missing = 0`,
     )
@@ -533,6 +561,7 @@ function toSummary(catalogId: string, r: FileRow, lookups: QueryLookups): ItemSu
     liveCompanionId: r.live_companion_id ?? null,
     isLivePrimary: !!r.live_companion_id,
     isLiveCompanion: !!r.live_primary_id,
+    videoCodec: r.video_codec ?? null,
     placeCountry: r.place_country ?? null,
     placeCity: r.place_city ?? null,
     hasFaces: lookups.faces.has(r.id),

@@ -98,6 +98,7 @@ export type ItemSummary = {
   liveCompanionId?: string | null;
   isLivePrimary?: boolean;
   isLiveCompanion?: boolean;
+  videoCodec?: string | null;
   placeCountry?: string | null;
   placeCity?: string | null;
   hasFaces?: boolean;
@@ -143,6 +144,8 @@ export type QueryFilter = {
   archived?: boolean | "only";
   recentlyDeleted?: boolean;
   hideLiveCompanions?: boolean;
+  /** When true, show every stack member. Default collapses to the cover. */
+  showStackMembers?: boolean;
   mostRecentN?: number;
   hasFaces?: boolean;
   peopleAny?: string[];

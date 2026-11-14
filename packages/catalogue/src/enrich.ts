@@ -6,13 +6,20 @@ import sharp from "sharp";
 import type { CatalogDb } from "./db/catalog.js";
 import { cacheDir } from "./db/catalog.js";
 import { computeDHash } from "./dhash.js";
+import { readStillContentIdentifier } from "./appleContentId.js";
 import { extractVideoPosterBuffer } from "./ffmpeg.js";
+import { writeDisplayJpeg, writePhotoThumbnail } from "./imageDecode.js";
 import { linkLivePhotos } from "./livePhotos.js";
+import { readQuickTimeLiveMeta } from "./quickTimeMeta.js";
 import type { ScanHooks } from "./scan.js";
 
-/** Rows still missing metadata, or videos that never received a poster frame. */
+/**
+ * Rows still missing metadata, or stills/videos that never got a thumbnail.
+ * Photo thumbs that failed under sharp (HEIC/BMP) stay enriched=1 with has_thumb=0;
+ * include them so a decoder fix can catch up without a full rescan.
+ */
 export const PENDING_ENRICH_WHERE =
-  "missing = 0 AND (enriched = 0 OR (kind = 'video' AND has_thumb = 0 AND thumb_failed = 0))";
+  "missing = 0 AND (enriched = 0 OR (has_thumb = 0 AND thumb_failed = 0 AND is_raw = 0 AND kind IN ('photo', 'video')))";
 
 export async function enrichPending(
   db: CatalogDb,
@@ -28,7 +35,10 @@ export async function enrichPending(
 
   const updateMeta = db.prepare(`
     UPDATE file SET width = @width, height = @height, duration = @duration, capture_time = @capture_time,
-      file_gps_lat = @lat, file_gps_lon = @lon, has_thumb = @has_thumb, thumb_failed = @thumb_failed, enriched = 1
+      file_gps_lat = @lat, file_gps_lon = @lon, has_thumb = @has_thumb, thumb_failed = @thumb_failed,
+      content_identifier = COALESCE(@content_identifier, content_identifier),
+      video_codec = COALESCE(@video_codec, video_codec),
+      enriched = 1
     WHERE id = @id
   `);
   const upsertHash = db.prepare(`
@@ -105,6 +115,8 @@ export async function enrichPending(
       let duration: number | null = row.duration;
       let hasThumb = row.has_thumb ? 1 : 0;
       let thumbFailed = row.thumb_failed ? 1 : 0;
+      let contentIdentifier: string | null = null;
+      let videoCodec: string | null = null;
 
       try {
         if (row.kind === "photo") {
@@ -119,19 +131,23 @@ export async function enrichPending(
           } catch {
             /* ignore EXIF failures */
           }
-          if (!row.is_raw) {
+          contentIdentifier = await readStillContentIdentifier(abs);
+          if (!row.is_raw && !hasThumb) {
             try {
-              const img = sharp(abs, { failOn: "none" }).rotate();
-              const meta = await img.metadata();
-              width = meta.width ?? null;
-              height = meta.height ?? null;
               const thumbPath = path.join(thumbs, `${row.id}.jpg`);
-              await img
-                .resize(320, 320, { fit: "inside", withoutEnlargement: true })
-                .jpeg({ quality: 80 })
-                .toFile(thumbPath);
+              const dims = await writePhotoThumbnail(abs, row.extension, thumbPath);
+              width = dims.width;
+              height = dims.height;
               hasThumb = 1;
+              thumbFailed = 0;
+              const ext = row.extension.toLowerCase();
+              if (ext === ".heic" || ext === ".heif") {
+                const heicDir = path.join(dataDir, "caches", catalogId, "heic");
+                fs.mkdirSync(heicDir, { recursive: true });
+                await writeDisplayJpeg(abs, row.extension, path.join(heicDir, `${row.id}.jpg`));
+              }
             } catch (e) {
+              thumbFailed = 1;
               const message = e instanceof Error ? e.message : String(e);
               console.error(`[enrich] thumb failed ${abs}:`, message);
               try {
@@ -144,31 +160,36 @@ export async function enrichPending(
               }
             }
           }
-        } else if (row.kind === "video" && !hasThumb && !thumbFailed) {
-          try {
-            const poster = await extractVideoPosterBuffer(abs);
-            duration = poster.duration;
-            const img = sharp(poster.buffer, { failOn: "none" });
-            const meta = await img.metadata();
-            width = meta.width ?? null;
-            height = meta.height ?? null;
-            const thumbPath = path.join(thumbs, `${row.id}.jpg`);
-            await img
-              .resize(320, 320, { fit: "inside", withoutEnlargement: true })
-              .jpeg({ quality: 80 })
-              .toFile(thumbPath);
-            hasThumb = 1;
-          } catch (e) {
-            thumbFailed = 1;
-            const message = e instanceof Error ? e.message : String(e);
-            console.error(`[enrich] video thumb failed ${abs}:`, message);
+        } else if (row.kind === "video") {
+          const qt = readQuickTimeLiveMeta(abs);
+          contentIdentifier = qt.contentIdentifier ?? "";
+          videoCodec = qt.videoCodec;
+          if (!hasThumb && !thumbFailed) {
             try {
-              fs.appendFileSync(
-                path.join(dataDir, "diagnostics", "catalogue-crash.log"),
-                `[enrich] video thumb failed ${abs}: ${message}\n`,
-              );
-            } catch {
-              /* ignore */
+              const poster = await extractVideoPosterBuffer(abs);
+              duration = poster.duration;
+              const img = sharp(poster.buffer, { failOn: "none" });
+              const meta = await img.metadata();
+              width = meta.width ?? null;
+              height = meta.height ?? null;
+              const thumbPath = path.join(thumbs, `${row.id}.jpg`);
+              await img
+                .resize(320, 320, { fit: "inside", withoutEnlargement: true })
+                .jpeg({ quality: 80 })
+                .toFile(thumbPath);
+              hasThumb = 1;
+            } catch (e) {
+              thumbFailed = 1;
+              const message = e instanceof Error ? e.message : String(e);
+              console.error(`[enrich] video thumb failed ${abs}:`, message);
+              try {
+                fs.appendFileSync(
+                  path.join(dataDir, "diagnostics", "catalogue-crash.log"),
+                  `[enrich] video thumb failed ${abs}: ${message}\n`,
+                );
+              } catch {
+                /* ignore */
+              }
             }
           }
         }
@@ -200,6 +221,8 @@ export async function enrichPending(
         lon,
         has_thumb: hasThumb,
         thumb_failed: thumbFailed,
+        content_identifier: contentIdentifier,
+        video_codec: videoCodec,
       });
       log.run(row.id);
       done += 1;
@@ -212,6 +235,16 @@ export async function enrichPending(
     }
   }
 
+  hooks.onProgress({
+    phase: "linking-live-photos",
+    progress: 0.96,
+    message: "Reading Live Photo identifiers",
+  });
+  try {
+    await fillMissingLivePhotoMeta(db, rootPath, hooks);
+  } catch (e) {
+    console.error("[enrich] live photo meta failed", e);
+  }
   hooks.onProgress({ phase: "linking-live-photos", progress: 0.97, message: "Linking Live Photos" });
   try {
     linkLivePhotos(db);
@@ -220,6 +253,42 @@ export async function enrichPending(
   }
   hooks.onProgress({ phase: "flushing", progress: 0.98, message: "Flushing" });
   hooks.onProgress({ phase: "done", progress: 1, state: "done", message: "Scan complete" });
+}
+
+/** Fill content_identifier / video_codec for already-enriched rows. */
+async function fillMissingLivePhotoMeta(
+  db: CatalogDb,
+  rootPath: string,
+  hooks: ScanHooks,
+): Promise<void> {
+  const rows = db
+    .prepare(
+      `SELECT id, relative_path, kind, extension FROM file
+       WHERE missing = 0 AND content_identifier IS NULL
+         AND kind IN ('photo', 'video')
+       LIMIT 500`,
+    )
+    .all() as Array<{ id: string; relative_path: string; kind: string; extension: string }>;
+  if (!rows.length) return;
+  const update = db.prepare(
+    `UPDATE file SET content_identifier = ?, video_codec = COALESCE(?, video_codec) WHERE id = ?`,
+  );
+  for (const row of rows) {
+    if (hooks.shouldCancel()) return;
+    const abs = path.join(rootPath, row.relative_path);
+    try {
+      if (row.kind === "photo") {
+        const id = await readStillContentIdentifier(abs);
+        update.run(id, null, row.id);
+      } else {
+        const qt = readQuickTimeLiveMeta(abs);
+        update.run(qt.contentIdentifier ?? "", qt.videoCodec, row.id);
+      }
+    } catch {
+      update.run("", null, row.id);
+    }
+    await new Promise((r) => setImmediate(r));
+  }
 }
 
 /** Publish video poster JPEGs before content hashing so the grid can show them. */

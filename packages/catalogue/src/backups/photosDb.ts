@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import Database from "better-sqlite3";
 import type { CatalogDb } from "../db/catalog.js";
+import { linkLivePhotos, resolvePhotosLivePairs } from "../livePhotos.js";
 
 /** Cocoa epoch → Unix ms. */
 function iosDateToMs(value: number): number | null {
@@ -215,14 +216,11 @@ export function applyPhotosSqliteFallback(db: CatalogDb, backupRoot: string): { 
       updated += 1;
     }
   }
-  const link = db.prepare(`UPDATE file SET live_primary_id = ?, live_companion_id = ? WHERE id = ?`);
-  for (const pair of maps.livePairs) {
-    const photoId = byOrigin.get(pair.photoPath);
-    const videoId = byOrigin.get(pair.videoPath);
-    if (!photoId || !videoId) continue;
-    link.run(photoId, videoId, photoId);
-    link.run(photoId, videoId, videoId);
-    updated += 1;
-  }
+  const photosPairs = resolvePhotosLivePairs(
+    db,
+    maps.livePairs.map((p) => ({ photoPath: p.photoPath, videoPath: p.videoPath })),
+  );
+  // Re-link with Photos.sqlite pairs between content-id and basename matching.
+  updated += linkLivePhotos(db, { photosPairs });
   return { updated };
 }

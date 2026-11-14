@@ -6,7 +6,6 @@ export {
   type BackupKind,
 } from "./detect.js";
 export { backupPhoneBrowserCategories, phoneBrowserPayload, type PhoneBrowserPayload, type PhoneCategoryStatus } from "./phoneBrowser.js";
-export type { PhoneBrowserCategory } from "./ios.js";
 export {
   getRememberedPassword,
   setRememberedPassword,

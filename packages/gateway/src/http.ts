@@ -52,6 +52,16 @@ import {
   listKnownPasswords,
   removeKnownPassword,
 } from "./knownPasswords.js";
+import { exportCatalogBackup, restoreCatalogBackup, CatalogBackupError } from "./catalogBackup.js";
+import {
+  buildDiagnosticsBundlePayload,
+  collectRecentTaskErrors,
+  writeDiagnosticsBundle,
+} from "./diagnosticsBundle.js";
+import {
+  scrubProfileSettingsForClient,
+  WRITE_ONLY_API_KEYS,
+} from "./settingsScrub.js";
 
 const clientDist = resolveClientDist();
 
@@ -130,32 +140,6 @@ function loadProfileSettings(db: DeploymentDb, profileId: string): Record<string
     ...defaultProfileSettings(),
     ...(row ? (JSON.parse(row.json) as Record<string, unknown>) : {}),
   };
-}
-
-/** Write-only API key fields → secret_store pointers; never persist plaintext keys. */
-const WRITE_ONLY_API_KEYS: Record<string, string> = {
-  assistantChatApiKey: "assistantChatApiKeyPtr",
-  captionApiKey: "captionApiKeyPtr",
-  imageGenApiKey: "imageGenApiKeyPtr",
-  videoGenApiKey: "videoGenApiKeyPtr",
-};
-
-function scrubProfileSettingsForClient(settings: Record<string, unknown>): Record<string, unknown> {
-  const out = { ...settings };
-  for (const [plain, ptr] of Object.entries(WRITE_ONLY_API_KEYS)) {
-    delete out[plain];
-    if (out[ptr]) {
-      out[`${plain}Set`] = true;
-      delete out[ptr];
-    } else {
-      out[`${plain}Set`] = false;
-    }
-  }
-  // Other secret pointers stay server-side only
-  for (const key of Object.keys(out)) {
-    if (key.endsWith("Ptr")) delete out[key];
-  }
-  return out;
 }
 
 function applyWriteOnlySecrets(
@@ -1105,6 +1089,36 @@ export function createGatewayServer(deps: GatewayDeps): http.Server {
         return;
       }
 
+      if (req.method === "GET" && pathname.match(/^\/api\/locations\/[^/]+\/phone\//)) {
+        const ctx = await requireSession(req, res);
+        if (!ctx) return;
+        const locationId = pathname.split("/")[3];
+        const mount = db
+          .prepare(`SELECT catalog_id FROM profile_mount WHERE id = ? AND profile_id = ?`)
+          .get(locationId, ctx.session.active_profile_id) as { catalog_id: string } | undefined;
+        if (!mount) {
+          send(res, 404, apiError("not_found", "Location not found"));
+          return;
+        }
+        const rest = pathname.replace(`/api/locations/${locationId}/phone`, "");
+        const qs = url.searchParams.toString();
+        const r = await workers.catalogue(
+          `/catalogs/${mount.catalog_id}/phone${rest}${qs ? `?${qs}` : ""}`,
+        );
+        if (r.headers.get("content-type")?.includes("application/octet-stream")) {
+          const buf = Buffer.from(await r.arrayBuffer());
+          res.writeHead(r.status, {
+            "Content-Type": "application/octet-stream",
+            "Content-Length": buf.length,
+            "Content-Disposition": r.headers.get("content-disposition") || "attachment",
+          });
+          res.end(buf);
+          return;
+        }
+        send(res, r.status, await r.json());
+        return;
+      }
+
       if (req.method === "DELETE" && pathname.startsWith("/api/locations/")) {
         const ctx = await requireSession(req, res);
         if (!ctx) return;
@@ -1636,21 +1650,20 @@ export function createGatewayServer(deps: GatewayDeps): http.Server {
       if (req.method === "POST" && pathname === "/api/diagnostics/bundle") {
         const ctx = await requireSession(req, res);
         if (!ctx) return;
-        const out = path.join(dataDir, "diagnostics", `bundle-${Date.now()}.json`);
-        fs.mkdirSync(path.dirname(out), { recursive: true });
-        fs.writeFileSync(
-          out,
-          JSON.stringify(
-            {
-              version: "0.1.0",
-              time: Date.now(),
-              profileId: ctx.session.active_profile_id,
-              settings: "redacted",
-            },
-            null,
-            2,
-          ),
-        );
+        const [c, a] = await Promise.all([
+          workers.catalogue("/tasks").catch(() => null),
+          workers.ai("/tasks").catch(() => null),
+        ]);
+        const ct = c ? ((await c.json()) as { tasks?: import("@mediamaster/shared").TaskProgress[] }).tasks || [] : [];
+        const at = a ? ((await a.json()) as { tasks?: import("@mediamaster/shared").TaskProgress[] }).tasks || [] : [];
+        const taskErrors = collectRecentTaskErrors([...ct, ...at]);
+        const settings = loadProfileSettings(db, ctx.session.active_profile_id);
+        const payload = buildDiagnosticsBundlePayload({
+          profileId: ctx.session.active_profile_id,
+          settings,
+          taskErrors,
+        });
+        const out = writeDiagnosticsBundle(dataDir, payload);
         send(res, 200, { path: out });
         return;
       }
@@ -1658,9 +1671,30 @@ export function createGatewayServer(deps: GatewayDeps): http.Server {
       if (req.method === "POST" && pathname === "/api/catalog/backup") {
         const ctx = await requireSession(req, res);
         if (!ctx) return;
-        const out = path.join(dataDir, "backups", `catalogs-${Date.now()}`);
-        fs.mkdirSync(out, { recursive: true });
+        const body = (await readJson(req)) as { outDir?: string };
+        const out = exportCatalogBackup(dataDir, typeof body.outDir === "string" ? body.outDir : undefined);
         send(res, 200, { path: out });
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/api/catalog/restore") {
+        const ctx = await requireSession(req, res);
+        if (!ctx) return;
+        const body = (await readJson(req)) as { path?: string; confirm?: boolean };
+        if (!body.path?.trim()) {
+          send(res, 400, apiError("invalid", "path required"));
+          return;
+        }
+        try {
+          const result = restoreCatalogBackup(dataDir, body.path, body.confirm === true);
+          send(res, 200, result);
+        } catch (e) {
+          if (e instanceof CatalogBackupError) {
+            send(res, 400, apiError("invalid", e.message));
+            return;
+          }
+          throw e;
+        }
         return;
       }
 

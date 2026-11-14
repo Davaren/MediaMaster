@@ -15,6 +15,8 @@ export function migrateCatalogDb(db: CatalogDb): void {
   for (const [col, decl] of [
     ["live_primary_id", "TEXT"],
     ["live_companion_id", "TEXT"],
+    ["content_identifier", "TEXT"],
+    ["video_codec", "TEXT"],
     ["place_country", "TEXT"],
     ["place_city", "TEXT"],
     ["place_name", "TEXT"],
@@ -28,7 +30,8 @@ export function migrateCatalogDb(db: CatalogDb): void {
     if (!hasColumn(db, "file", col)) db.exec(`ALTER TABLE file ADD COLUMN ${col} ${decl}`);
   }
   db.exec(`CREATE INDEX IF NOT EXISTS idx_file_backup_source ON file(backup_source);
-    CREATE INDEX IF NOT EXISTS idx_file_message_chat ON file(message_chat_id);`);
+    CREATE INDEX IF NOT EXISTS idx_file_message_chat ON file(message_chat_id);
+    CREATE INDEX IF NOT EXISTS idx_file_content_identifier ON file(content_identifier);`);
   db.exec(`
     CREATE TABLE IF NOT EXISTS nsfw_cache (
       file_id TEXT PRIMARY KEY REFERENCES file(id),

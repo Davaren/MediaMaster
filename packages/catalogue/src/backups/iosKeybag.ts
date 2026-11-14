@@ -1,6 +1,9 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { createRequire } from "node:module";
+
+const require = createRequire(import.meta.url);
 
 type TlvMap = Map<string, Buffer[]>;
 
@@ -54,7 +57,6 @@ function aesUnwrap(kek: Buffer, wrapped: Buffer): Buffer {
  * Extract BackupKeyBag blob from Manifest.plist (binary or XML).
  */
 export function extractBackupKeyBag(manifestPlist: Buffer): Buffer | null {
-  const text = manifestPlist.toString("latin1");
   // XML plist base64
   const xml = /<key>BackupKeyBag<\/key>\s*<data>\s*([^<]+)\s*<\/data>/i.exec(
     manifestPlist.toString("utf8"),
@@ -66,13 +68,23 @@ export function extractBackupKeyBag(manifestPlist: Buffer): Buffer | null {
       /* continue */
     }
   }
-  // Binary plist: look for ASCII "BackupKeyBag" then nearby data — fragile; try TLV after marker.
+  try {
+    // Dynamic import kept sync via createRequire-style: package is CJS.
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const bplist = require("bplist-parser") as {
+      parseBuffer: (buf: Buffer) => unknown[];
+    };
+    const parsed = bplist.parseBuffer(manifestPlist);
+    const root = parsed?.[0] as { BackupKeyBag?: Buffer } | undefined;
+    if (root?.BackupKeyBag && Buffer.isBuffer(root.BackupKeyBag)) {
+      return root.BackupKeyBag;
+    }
+  } catch {
+    /* not binary plist or missing key */
+  }
   const marker = Buffer.from("BackupKeyBag", "ascii");
   const idx = manifestPlist.indexOf(marker);
   if (idx < 0) return null;
-  // Heuristic: after the key name, binary plists often store a data length. Fall back to
-  // scanning for a TLV-looking blob with VERS/SALT tags later in the file.
-  void text;
   for (let i = idx; i < manifestPlist.length - 8; i++) {
     if (manifestPlist.subarray(i, i + 4).toString("ascii") === "VERS") {
       return manifestPlist.subarray(i);

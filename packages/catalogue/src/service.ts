@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   DEFAULT_IGNORE_NAMES,
+  needsImageProxy,
   newId,
   type AlbumSummary,
   type CollectionSummary,
@@ -41,6 +42,15 @@ import { openCatalogDb, openOverlayDb, cacheDir, type CatalogDb } from "./db/cat
 import { enrichPending, PENDING_ENRICH_WHERE } from "./enrich.js";
 import { batchOverlay, listTagSuggestions, patchOverlay, type OverlayPatch } from "./overlays.js";
 import { getItem, getItemDetail, queryCatalog } from "./query.js";
+import {
+  addToStack,
+  createStack,
+  dissolveStack,
+  getStack,
+  removeFromStack,
+  setStackCover,
+  type StackSummary,
+} from "./stacks.js";
 import {
   findOrCreateCatalog,
   getCatalog,
@@ -126,6 +136,11 @@ import {
 } from "./characterSheet.js";
 import { ingestUploadFile } from "./upload.js";
 import { stopAllWatches, stopWatch, watchMount } from "./watch.js";
+import {
+  assignFacePersonInOverlay,
+  rejectFacePersonInOverlay,
+  tryAutoAssignFaceInOverlay,
+} from "./faceAssignment.js";
 
 export type ProgressListener = (event: {
   type: "task.progress" | "task.finished" | "catalog.changed" | "upload.progress";
@@ -606,11 +621,14 @@ export class CatalogService {
           },
         });
         if (outcome.found) {
-          markUnlocked(info.rootPath, outcome.password, kind);
           this.setMeta(opts.catalogId, "backup_locked", "0");
+          setRememberedPassword(overlay, this.dataDir, opts.locationId, outcome.password);
           setUnlockCheckpoint(overlay, opts.locationId, null);
           emit("done", "unlocked", 100, "Password found");
-          await this.rescan(opts.catalogId, opts.profileId);
+          await this.rescan(opts.catalogId, opts.profileId, {
+            unlockPassword: outcome.password,
+            locationId: opts.locationId,
+          });
           return;
         }
         if (outcome.found === false && "paused" in outcome && outcome.paused) {
@@ -1036,6 +1054,26 @@ export class CatalogService {
       fileId,
       restriction,
     );
+  }
+
+  // —— Stacks ——
+  getStack(profileId: string, stackId: string): StackSummary | null {
+    return getStack(this.getOverlayDb(profileId), stackId);
+  }
+  createStack(profileId: string, fileIds: string[]): StackSummary {
+    return createStack(this.getOverlayDb(profileId), fileIds);
+  }
+  setStackCover(profileId: string, stackId: string, coverFileId: string): void {
+    setStackCover(this.getOverlayDb(profileId), stackId, coverFileId);
+  }
+  addToStack(profileId: string, stackId: string, fileIds: string[]): void {
+    addToStack(this.getOverlayDb(profileId), stackId, fileIds);
+  }
+  removeFromStack(profileId: string, stackId: string, fileIds: string[]): void {
+    removeFromStack(this.getOverlayDb(profileId), stackId, fileIds);
+  }
+  dissolveStack(profileId: string, stackId: string): void {
+    dissolveStack(this.getOverlayDb(profileId), stackId);
   }
 
   // —— Albums ——
@@ -1542,6 +1580,12 @@ export class CatalogService {
 
   clearCatalogCache(catalogId: string, category: string): void {
     clearCacheCategory(this.dataDir, this.getCatalogDb(catalogId), catalogId, category);
+    if (category === "thumbnails" || category === "heic") {
+      const info = this.catalogInfo(catalogId);
+      if (info && !info.offline) {
+        void this.enrichBacklog([{ id: catalogId, root_path: info.rootPath }]);
+      }
+    }
   }
 
   /** Resolve a file id across open / registry catalogs. */
@@ -1672,7 +1716,9 @@ export class CatalogService {
           .get(f.id) as { person_id: string | null; status: string } | undefined;
         const status = assignment?.status ?? "unassigned";
         if (filter === "unassigned" && status !== "unassigned") continue;
-        if (filter === "assigned" && status === "unassigned") continue;
+        if (filter === "assigned" && status !== "assigned") continue;
+        if (filter === "suggested" && status !== "suggested") continue;
+        if (filter === "uncertain" && status !== "uncertain") continue;
         out.push({
           id: f.id,
           fileId: f.file_id,
@@ -1682,6 +1728,26 @@ export class CatalogService {
       }
     }
     return out.slice(0, 200);
+  }
+
+  assignFacePerson(profileId: string, faceId: string, personId: string): void {
+    const overlay = this.getOverlayDb(profileId);
+    const person = overlay.prepare(`SELECT id FROM person WHERE id = ?`).get(personId);
+    if (!person) throw Object.assign(new Error("Person not found"), { code: "not_found" });
+    assignFacePersonInOverlay(overlay, faceId, personId);
+  }
+
+  rejectFacePerson(profileId: string, faceId: string, personId: string): void {
+    const overlay = this.getOverlayDb(profileId);
+    rejectFacePersonInOverlay(overlay, faceId, personId);
+  }
+
+  /**
+   * Auto-assign hook used by AI preview/assign jobs; skips excluded persons and already-assigned faces.
+   */
+  autoAssignFace(profileId: string, faceId: string, personId: string): boolean {
+    const overlay = this.getOverlayDb(profileId);
+    return tryAutoAssignFaceInOverlay(overlay, faceId, personId);
   }
 
   ingestFaceDetections(
@@ -2076,13 +2142,21 @@ export class CatalogService {
     catalogId: string,
     fileId: string,
     variant: "original" | "thumb" | "preview" | "edited",
-  ): { path: string; contentType: string } | null {
+  ): { path: string; contentType: string; videoCodec?: string | null } | null {
     const info = this.catalogInfo(catalogId);
     if (!info || info.offline) return null;
     const row = this.getCatalogDb(catalogId)
-      .prepare(`SELECT relative_path, name, kind, has_thumb FROM file WHERE id = ? AND missing = 0`)
+      .prepare(
+        `SELECT relative_path, name, kind, has_thumb, video_codec FROM file WHERE id = ? AND missing = 0`,
+      )
       .get(fileId) as
-      | { relative_path: string; name: string; kind: string; has_thumb: number }
+      | {
+          relative_path: string;
+          name: string;
+          kind: string;
+          has_thumb: number;
+          video_codec: string | null;
+        }
       | undefined;
     if (!row) return null;
     if (variant === "thumb" || variant === "preview") {
@@ -2090,10 +2164,20 @@ export class CatalogService {
       if (fs.existsSync(thumb)) return { path: thumb, contentType: "image/jpeg" };
       if (variant === "thumb") return null;
     }
+    if (needsImageProxy(row.name) && (variant === "original" || variant === "preview")) {
+      const heicJpeg = path.join(this.dataDir, "caches", catalogId, "heic", `${fileId}.jpg`);
+      if (fs.existsSync(heicJpeg)) return { path: heicJpeg, contentType: "image/jpeg" };
+      const thumb = path.join(cacheDir(this.dataDir, catalogId), `${fileId}.jpg`);
+      if (fs.existsSync(thumb)) return { path: thumb, contentType: "image/jpeg" };
+    }
     const mediaRoot = this.mediaRootForCatalog(catalogId) ?? info.rootPath;
     const abs = path.join(mediaRoot, row.relative_path);
     if (!fs.existsSync(abs)) return null;
-    return { path: abs, contentType: guessContentType(row.name) };
+    return {
+      path: abs,
+      contentType: guessContentType(row.name),
+      videoCodec: row.video_codec ?? null,
+    };
   }
 
   relink(catalogId: string, newPath: string): { sample: string[] } {
@@ -2202,6 +2286,13 @@ function guessContentType(name: string): string {
       return "image/gif";
     case ".webp":
       return "image/webp";
+    case ".bmp":
+    case ".dib":
+      return "image/bmp";
+    case ".heic":
+      return "image/heic";
+    case ".heif":
+      return "image/heif";
     case ".mp4":
     case ".m4v":
       return "video/mp4";

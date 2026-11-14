@@ -65,7 +65,7 @@ function seedDefaults(db: DeploymentDb): void {
 export function defaultProfileSettings() {
   return {
     theme: "system",
-    hideLiveCompanions: false,
+    hideLiveCompanions: true,
     scanOnLoad: false,
     preserveAppleOriginals: true,
     embedOnSave: false,

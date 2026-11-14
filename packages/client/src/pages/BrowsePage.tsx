@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Link, useLocation, useNavigate, useParams } from "react-router-dom";
+import { Link, useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import type {
   AlbumSummary,
   ItemSummary,
@@ -20,16 +20,21 @@ const PAGE_SIZE = 100;
 export function BrowsePage() {
   const { locationId, albumId } = useParams();
   const location = useLocation();
+  const [searchParams, setSearchParams] = useSearchParams();
   const navigate = useNavigate();
   const { locations, messages, refreshLocations, connected, session } = useApp();
+  const activeLocation = locations.find((l) => l.id === locationId);
+  const isBackupLocation = activeLocation?.kind === "backup" || !!activeLocation?.locked;
   const { browseFilter, ackBrowseFilter, setSelectedIds } = useAssistant();
   const [items, setItems] = useState<ItemSummary[]>([]);
   const [total, setTotal] = useState(0);
   const [filter, setFilter] = useState<QueryFilter>({ sort: "newest" });
+  const [hideLiveCompanions, setHideLiveCompanions] = useState(true);
   const [albums, setAlbums] = useState<AlbumSummary[]>([]);
   const [smartAlbums, setSmartAlbums] = useState<SmartAlbumSummary[]>([]);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [viewerIndex, setViewerIndex] = useState<number | null>(null);
+  const [viewerPlayLive, setViewerPlayLive] = useState(false);
   const [showMap, setShowMap] = useState(false);
   const [mapPoints, setMapPoints] = useState<Array<{ id: string; lat: number; lon: number }>>([]);
   const [folderPath, setFolderPath] = useState("");
@@ -45,6 +50,7 @@ export function BrowsePage() {
   const [groupBy, setGroupBy] = useState<QueryFilter["group"]>("none");
   const [anchorIndex, setAnchorIndex] = useState<number | null>(null);
   const [dateShiftDays, setDateShiftDays] = useState(0);
+  const [showStackMembers, setShowStackMembers] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const gridRef = useRef<HTMLDivElement>(null);
   const sentinelRef = useRef<HTMLDivElement>(null);
@@ -58,15 +64,36 @@ export function BrowsePage() {
   const isArchived = location.pathname.includes("/archived");
   const isDeleted = location.pathname.includes("/recently-deleted");
 
+  useEffect(() => {
+    const src = searchParams.get("backupSource");
+    if (src === "camera" || src === "messages" || src === "music") {
+      setFilter((f) => ({
+        ...f,
+        backupSource: src,
+        kind: src === "music" ? "audio" : f.kind,
+        offset: 0,
+      }));
+    }
+  }, [searchParams]);
+
   scopeRef.current = {
     ...filter,
     locationId,
     albumId,
     archived: isArchived ? "only" : undefined,
     recentlyDeleted: isDeleted || undefined,
+    hideLiveCompanions,
+    showStackMembers,
     limit: undefined,
     offset: undefined,
   };
+
+  useEffect(() => {
+    void clientApi
+      .profileSettings()
+      .then((s) => setHideLiveCompanions(s.hideLiveCompanions !== false))
+      .catch(() => setHideLiveCompanions(true));
+  }, []);
 
   function runSerialized(task: () => Promise<void>): Promise<void> {
     const next = chainRef.current.then(task, task);
@@ -171,7 +198,7 @@ export function BrowsePage() {
     const t = setInterval(() => void load(), 4000);
     return () => clearInterval(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [connected, filter, locationId, albumId, isArchived, isDeleted]);
+  }, [connected, filter, locationId, albumId, isArchived, isDeleted, hideLiveCompanions, showStackMembers]);
 
   useEffect(() => {
     if (viewerIndex == null || items.length >= total) return;
@@ -262,7 +289,7 @@ export function BrowsePage() {
       else if (added.kind === "backup") {
         parts.push(
           added.locked
-            ? "Phone backup mounted (locked — unlock in Tools)"
+            ? "Phone backup mounted (locked — open Tools to unlock)"
             : "Phone backup mounted",
         );
       }
@@ -356,6 +383,38 @@ export function BrowsePage() {
           <option value="video">{messages.videos}</option>
           <option value="audio">{messages.music}</option>
         </select>
+        {isBackupLocation ? (
+          <>
+            <select
+              aria-label="Backup source"
+              value={filter.backupSource ?? "all"}
+              onChange={(e) => {
+                const value = e.target.value;
+                setFilter((f) => ({
+                  ...f,
+                  backupSource:
+                    value === "all"
+                      ? undefined
+                      : (value as "camera" | "messages" | "music"),
+                  kind: value === "music" ? "audio" : f.kind === "audio" && value !== "music" ? undefined : f.kind,
+                  offset: 0,
+                }));
+                const next = new URLSearchParams(searchParams);
+                if (value === "all") next.delete("backupSource");
+                else next.set("backupSource", value);
+                setSearchParams(next);
+              }}
+            >
+              <option value="all">All sources</option>
+              <option value="camera">Camera</option>
+              <option value="messages">Messages</option>
+              <option value="music">Music</option>
+            </select>
+            <Link className="btn" to={`/browse/locations/${locationId}/phone`}>
+              Phone browser
+            </Link>
+          </>
+        ) : null}
         <select
           aria-label="Sort"
           value={filter.sort ?? "newest"}
@@ -394,6 +453,32 @@ export function BrowsePage() {
         </select>
         <button type="button" className="btn" onClick={() => setShowMap((v) => !v)}>
           {messages.map}
+        </button>
+        <label style={{ display: "flex", alignItems: "center", gap: 4 }}>
+          <input
+            type="checkbox"
+            checked={showStackMembers}
+            onChange={(e) => setShowStackMembers(e.target.checked)}
+          />
+          Show stack members
+        </label>
+        <button
+          type="button"
+          className="btn"
+          disabled={
+            selected.size !== 1 || !items.find((i) => selected.has(i.id))?.stackId
+          }
+          onClick={() => {
+            const item = items.find((i) => selected.has(i.id));
+            if (!item?.stackId) return;
+            void clientApi.getStack(item.stackId).then((r) => {
+              if (r.stack.fileIds.length >= 2) {
+                navigate(`/compare?ids=${encodeURIComponent(r.stack.fileIds.join(","))}`);
+              }
+            });
+          }}
+        >
+          Open stack
         </button>
         <span style={{ color: "var(--muted)" }}>
           {items.length > 0 && items.length < total ? `${items.length} of ${total}` : total} items
@@ -540,6 +625,156 @@ export function BrowsePage() {
             >
               Apply date shift
             </button>
+            <button
+              type="button"
+              className="btn"
+              disabled={
+                [...selected].filter((id) => items.find((i) => i.id === id)?.kind === "photo").length < 2
+              }
+              onClick={() => {
+                const photoIds = [...selected].filter(
+                  (id) => items.find((i) => i.id === id)?.kind === "photo",
+                );
+                if (photoIds.length < 2) return;
+                navigate(`/compare?ids=${encodeURIComponent(photoIds.join(","))}`);
+              }}
+            >
+              Compare
+            </button>
+            <button
+              type="button"
+              className="btn"
+              disabled={
+                [...selected].filter((id) => items.find((i) => i.id === id)?.kind === "photo").length < 2
+              }
+              onClick={() => {
+                const photoIds = [...selected].filter(
+                  (id) => items.find((i) => i.id === id)?.kind === "photo",
+                );
+                if (photoIds.length < 2) return;
+                void clientApi
+                  .createStack(photoIds)
+                  .then(() => {
+                    setUploadStatus(`Stacked ${photoIds.length} photos`);
+                    setSelected(new Set());
+                    return load();
+                  })
+                  .catch((e: Error) => setErr(e.message));
+              }}
+            >
+              Stack
+            </button>
+            <button
+              type="button"
+              className="btn"
+              disabled={![...selected].some((id) => items.find((i) => i.id === id)?.stackId)}
+              onClick={() => {
+                const stackIds = new Set(
+                  [...selected]
+                    .map((id) => items.find((i) => i.id === id)?.stackId)
+                    .filter((s): s is string => !!s),
+                );
+                void Promise.all([...stackIds].map((id) => clientApi.dissolveStack(id)))
+                  .then(() => {
+                    setUploadStatus("Stack dissolved");
+                    return load();
+                  })
+                  .catch((e: Error) => setErr(e.message));
+              }}
+            >
+              Dissolve stack
+            </button>
+            <button
+              type="button"
+              className="btn"
+              disabled={
+                ![...selected].some((id) => {
+                  const it = items.find((i) => i.id === id);
+                  return it?.kind === "photo" && !it.raw;
+                })
+              }
+              onClick={() => {
+                const photos = items.filter((i) => selected.has(i.id) && i.kind === "photo" && !i.raw);
+                if (!photos.length) return;
+                if (photos.length > 1 && !confirm(`Rotate ${photos.length} photos clockwise?`)) return;
+                const shared = photos.some((p) => {
+                  const loc = locations.find((l) => l.catalogId === p.catalogId);
+                  return (loc?.otherMountCount ?? 0) > 0;
+                });
+                if (shared && !confirm("Some files are shared with other profiles. Rotate anyway?")) return;
+                void Promise.all(
+                  photos.map((p) => clientApi.rotateItem(p.id, { catalogId: p.catalogId, degrees: 90 })),
+                )
+                  .then(() => {
+                    setUploadStatus(`Rotated ${photos.length} photo(s)`);
+                    return load();
+                  })
+                  .catch((e: Error) => setErr(e.message));
+              }}
+            >
+              Rotate clockwise
+            </button>
+            <button
+              type="button"
+              className="btn"
+              disabled={selected.size < 2}
+              onClick={() => {
+                const ids = [...selected];
+                const sourceId =
+                  ids.length === 2
+                    ? ids[0]!
+                    : prompt(`Source item id for metadata (one of: ${ids.slice(0, 3).join(", ")}…)`, ids[0]);
+                if (!sourceId || !selected.has(sourceId)) return;
+                const source = items.find((i) => i.id === sourceId);
+                if (!source) return;
+                const targets = ids.filter((id) => id !== sourceId);
+                void clientApi
+                  .itemDetail(sourceId)
+                  .then((d) =>
+                    clientApi.batchItems(targets, {
+                      caption: d.caption,
+                      rating: d.rating,
+                      tags: d.tags,
+                      notes: d.notes,
+                    }),
+                  )
+                  .then(() => {
+                    setUploadStatus(`Copied metadata to ${targets.length} item(s)`);
+                    return load();
+                  })
+                  .catch((e: Error) => setErr(e.message));
+              }}
+            >
+              Copy metadata
+            </button>
+            <button
+              type="button"
+              className="btn"
+              disabled={![...selected].some((id) => items.find((i) => i.id === id)?.kind === "audio")}
+              onClick={() => {
+                const audio = items.filter((i) => selected.has(i.id) && i.kind === "audio");
+                if (!audio.length) return;
+                try {
+                  const raw = sessionStorage.getItem("mediamaster.audioQueue");
+                  const prev = raw
+                    ? (JSON.parse(raw) as { items: Array<{ id: string; name: string }>; index: number })
+                    : { items: [], index: 0 };
+                  const seen = new Set(prev.items.map((i) => i.id));
+                  for (const a of audio) {
+                    if (!seen.has(a.id)) {
+                      prev.items.push({ id: a.id, name: a.name });
+                      seen.add(a.id);
+                    }
+                  }
+                  sessionStorage.setItem("mediamaster.audioQueue", JSON.stringify(prev));
+                  setUploadStatus(`Queued ${audio.length} track(s)`);
+                } catch {
+                  setErr("Could not update audio queue");
+                }
+              }}
+            >
+              Enqueue audio
+            </button>
             <button type="button" className="btn" onClick={() => setSelected(new Set())}>
               Clear
             </button>
@@ -637,7 +872,14 @@ export function BrowsePage() {
             groupBy={groupBy}
             selected={selected}
             gridRef={gridRef}
-            onOpen={(index) => setViewerIndex(index)}
+            onOpen={(index) => {
+              setViewerPlayLive(false);
+              setViewerIndex(index);
+            }}
+            onPlayLive={(index) => {
+              setViewerPlayLive(true);
+              setViewerIndex(index);
+            }}
             onSelect={(index, e) => {
               const item = items[index];
               if (!item) return;
@@ -659,6 +901,7 @@ export function BrowsePage() {
               }
               setSelected(new Set([item.id]));
               setAnchorIndex(index);
+              setViewerPlayLive(false);
               setViewerIndex(index);
             }}
           />
@@ -674,11 +917,18 @@ export function BrowsePage() {
         <Viewer
           items={items}
           index={viewerIndex}
-          onClose={() => setViewerIndex(null)}
-          onIndex={setViewerIndex}
+          onClose={() => {
+            setViewerIndex(null);
+            setViewerPlayLive(false);
+          }}
+          onIndex={(i) => {
+            setViewerPlayLive(false);
+            setViewerIndex(i);
+          }}
           onChanged={load}
           canEdit={session?.role !== "viewer"}
           selectionScope={[...selected]}
+          playLive={viewerPlayLive}
         />
       ) : null}
     </div>
@@ -708,6 +958,7 @@ function BrowseGrid({
   selected,
   gridRef,
   onOpen,
+  onPlayLive,
   onSelect,
 }: {
   items: ItemSummary[];
@@ -716,6 +967,7 @@ function BrowseGrid({
   selected: Set<string>;
   gridRef: React.RefObject<HTMLDivElement | null>;
   onOpen: (index: number) => void;
+  onPlayLive: (index: number) => void;
   onSelect: (index: number, e: React.MouseEvent) => void;
 }) {
   const sections: Array<{ title: string; entries: Array<{ item: ItemSummary; index: number }> }> = [];
@@ -759,7 +1011,30 @@ function BrowseGrid({
                     <span>
                       {item.rating ? `${item.rating}★ ` : ""}
                       {item.name}
+                      {item.liveCompanionId ? " · LIVE" : ""}
+                      {item.stackId ? " · Stack" : ""}
                     </span>
+                    {item.liveCompanionId ? (
+                      <span
+                        role="button"
+                        tabIndex={0}
+                        className="btn"
+                        style={{ padding: "0.15rem 0.4rem", fontSize: "0.7rem" }}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onPlayLive(index);
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" || e.key === " ") {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            onPlayLive(index);
+                          }
+                        }}
+                      >
+                        Play
+                      </span>
+                    ) : null}
                     {viewMode === "details" ? (
                       <span style={{ color: "var(--muted)", fontSize: "0.8rem" }}>
                         {item.width}×{item.height} · {new Date(item.mtime).toLocaleDateString()}
@@ -786,6 +1061,31 @@ function BrowseGrid({
                       {item.kind}
                     </div>
                   )}
+                  {item.stackId ? <span className="live-badge" style={{ left: 4, right: "auto" }}>Stack</span> : null}
+                  {item.liveCompanionId ? (
+                    <>
+                      <span className="live-badge">LIVE</span>
+                      <span
+                        role="button"
+                        tabIndex={0}
+                        className="live-play"
+                        aria-label={`Play Live Photo ${item.name}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onPlayLive(index);
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" || e.key === " ") {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            onPlayLive(index);
+                          }
+                        }}
+                      >
+                        ▶
+                      </span>
+                    </>
+                  ) : null}
                   {(viewMode === "tiles" || viewMode === "xlarge" || viewMode === "large") && (
                     <span className="label">
                       {item.rating ? `${item.rating}★ ` : ""}

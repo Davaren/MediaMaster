@@ -35,11 +35,20 @@ const BROWSER_VIDEO = new Set([".mp4", ".m4v", ".mov", ".webm"]);
 
 /**
  * AVI, MKV, WMV, and MPEG transport streams are indexed, but browsers will not
- * decode them. Playback serves an H.264 MP4 proxy instead.
+ * decode them. HEVC (hvc1/hev1) inside .mov/.mp4 likewise needs an H.264 proxy
+ * on platforms without a hardware HEVC decoder.
  */
-export function needsPlaybackTranscode(name: string): boolean {
+export function needsPlaybackTranscode(name: string, codec?: string | null): boolean {
+  if (codec === "hevc") return true;
   const ext = extensionOf(name);
   return VIDEO.has(ext) && !BROWSER_VIDEO.has(ext);
+}
+
+/** HEIC/HEIF stills need a JPEG proxy; browsers will not decode them natively. */
+const BROWSER_IMAGE_PROXY = new Set([".heic", ".heif"]);
+
+export function needsImageProxy(name: string): boolean {
+  return BROWSER_IMAGE_PROXY.has(extensionOf(name));
 }
 
 const AUDIO = new Set([".mp3", ".m4a", ".aac", ".flac", ".wav", ".ogg", ".aiff", ".aif"]);

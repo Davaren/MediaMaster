@@ -1,4 +1,4 @@
-import { NavLink, Route, Routes, useLocation } from "react-router-dom";
+import { Link, NavLink, Route, Routes, useLocation } from "react-router-dom";
 import { useEffect, useState } from "react";
 import { useApp } from "./state";
 import { AssistantPage } from "./pages/AssistantPage";
@@ -10,6 +10,8 @@ import { SettingsPage } from "./pages/SettingsPage";
 import { SignInPage } from "./pages/SignInPage";
 import { TasksPage } from "./pages/TasksPage";
 import { ToolsPage } from "./pages/ToolsPage";
+import { PhoneBrowserPage } from "./pages/PhoneBrowserPage";
+import { ComparePage } from "./pages/ComparePage";
 import { LibraryAssistant } from "./components/LibraryAssistant";
 import { clientApi } from "./api";
 
@@ -22,12 +24,20 @@ export function App() {
     aiTasks,
     indexingPaused,
     setIndexingPaused,
+    lastFinished,
+    dismissLastFinished,
     messages,
     error,
   } = useApp();
   const location = useLocation();
   const [assistantOpen, setAssistantOpen] = useState(false);
   const onAssistantPage = location.pathname.startsWith("/assistant");
+
+  useEffect(() => {
+    if (lastFinished?.state === "done") dismissLastFinished();
+    // Success notice clears on navigation; errors stay until dismissed.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [location.pathname]);
 
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
@@ -116,6 +126,7 @@ export function App() {
           <Route path="/" element={<BrowsePage />} />
           <Route path="/browse" element={<BrowsePage />} />
           <Route path="/browse/locations/:locationId" element={<BrowsePage />} />
+          <Route path="/browse/locations/:locationId/phone" element={<PhoneBrowserPage />} />
           <Route path="/browse/albums/:albumId" element={<BrowsePage />} />
           <Route path="/browse/archived" element={<BrowsePage />} />
           <Route path="/browse/recently-deleted" element={<BrowsePage />} />
@@ -128,10 +139,36 @@ export function App() {
           <Route path="/settings/:section" element={<SettingsPage />} />
           <Route path="/tasks" element={<TasksPage />} />
           <Route path="/signin" element={<SignInPage />} />
+          <Route path="/compare" element={<ComparePage />} />
         </Routes>
       </main>
 
       <footer className="tasks-bar" aria-label="Running tasks">
+        {lastFinished ? (
+          <div
+            className="task-finished-notice"
+            role="status"
+            style={{
+              gridColumn: "1 / -1",
+              padding: "0.25rem 0.5rem",
+              color: lastFinished.state === "error" ? "var(--danger)" : "var(--ok)",
+              display: "flex",
+              gap: "0.75rem",
+              alignItems: "center",
+            }}
+          >
+            <span>
+              {lastFinished.type} {lastFinished.state}
+              {lastFinished.error ? `: ${lastFinished.error}` : ""}
+            </span>
+            <Link to="/tasks">Tasks</Link>
+            {lastFinished.state === "error" ? (
+              <button type="button" className="btn" onClick={() => dismissLastFinished()}>
+                Dismiss
+              </button>
+            ) : null}
+          </div>
+        ) : null}
         <div className="track">
           <h4>{messages.catalogueTrack}</h4>
           {catalogueTasks.length === 0 ? (

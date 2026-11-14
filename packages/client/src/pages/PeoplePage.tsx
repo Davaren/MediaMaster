@@ -16,7 +16,8 @@ export function PeoplePage() {
   const { messages, locations } = useApp();
   const [people, setPeople] = useState<Array<{ id: string; name: string; photoCount: number }>>([]);
   const [name, setName] = useState("");
-  const [faces, setFaces] = useState<Array<{ id: string; fileId: string; status: string }>>([]);
+  const [faces, setFaces] = useState<Array<{ id: string; fileId: string; status: string; personId: string | null }>>([]);
+  const [assignPersonByFace, setAssignPersonByFace] = useState<Record<string, string>>({});
   const [tab, setTab] = useState<"people" | "review" | "sheets">("people");
   const [reviewFilter, setReviewFilter] = useState("unassigned");
   const [selectedPerson, setSelectedPerson] = useState<string>("");
@@ -177,11 +178,62 @@ export function PeoplePage() {
             <p className="empty">No faces in this review filter. Run Analyze to detect faces.</p>
           ) : (
             <ul>
-              {faces.map((f) => (
-                <li key={f.id}>
-                  {f.id.slice(0, 8)} · file {f.fileId.slice(0, 8)} · {f.status}
-                </li>
-              ))}
+              {faces.map((f) => {
+                const selected =
+                  assignPersonByFace[f.id] ?? f.personId ?? people[0]?.id ?? "";
+                const assignedPersonId = f.personId;
+                return (
+                  <li key={f.id} className="toolbar" style={{ flexWrap: "wrap", marginBottom: 8 }}>
+                    <span>
+                      {f.id.slice(0, 8)} · file {f.fileId.slice(0, 8)} · {f.status}
+                      {assignedPersonId
+                        ? ` · ${people.find((p) => p.id === assignedPersonId)?.name ?? assignedPersonId.slice(0, 8)}`
+                        : ""}
+                    </span>
+                    <select
+                      value={selected}
+                      onChange={(e) =>
+                        setAssignPersonByFace((prev) => ({ ...prev, [f.id]: e.target.value }))
+                      }
+                      aria-label={`Assign person for face ${f.id.slice(0, 8)}`}
+                    >
+                      <option value="">Choose person…</option>
+                      {people.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.name}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      className="btn primary"
+                      disabled={!selected}
+                      onClick={() =>
+                        void clientApi.assignFacePerson(f.id, selected).then(() => {
+                          setMsg("Face assigned");
+                          return reload();
+                        })
+                      }
+                    >
+                      Assign
+                    </button>
+                    {assignedPersonId ? (
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() =>
+                          void clientApi.rejectFacePerson(f.id, assignedPersonId).then(() => {
+                            setMsg("Marked as not this person");
+                            return reload();
+                          })
+                        }
+                      >
+                        Not this person
+                      </button>
+                    ) : null}
+                  </li>
+                );
+              })}
             </ul>
           )}
         </section>

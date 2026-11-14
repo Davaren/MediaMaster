@@ -73,6 +73,11 @@ export function FolderList({
               {loc.kind === "backup" ? " · backup" : ""}
               {loc.locked ? " · locked" : ""}
             </Link>
+            {loc.kind === "backup" ? (
+              <div>
+                <Link to={`/browse/locations/${loc.id}/phone`}>Phone browser</Link>
+              </div>
+            ) : null}
             <div className="path">{loc.path}</div>
             {loc.offline ? <div className="note">{messages.offlineLocation}</div> : null}
             {loc.sharedCatalog ? (

@@ -16,6 +16,14 @@ import type {
 import { en } from "@mediamaster/shared/browser";
 import { clientApi } from "./api";
 
+export type FinishedNotice = {
+  id: string;
+  type: string;
+  state: "done" | "cancelled" | "error";
+  error?: string;
+  track: string;
+};
+
 type AppState = {
   connected: boolean;
   health: HealthResponse | null;
@@ -25,6 +33,8 @@ type AppState = {
   aiTasks: TaskProgress[];
   indexingPaused: boolean;
   error: string | null;
+  lastFinished: FinishedNotice | null;
+  dismissLastFinished: () => void;
   refreshSession: () => Promise<void>;
   refreshLocations: () => Promise<void>;
   setIndexingPaused: (v: boolean) => void;
@@ -42,6 +52,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [aiTasks, setAiTasks] = useState<TaskProgress[]>([]);
   const [indexingPaused, setIndexingPaused] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [lastFinished, setLastFinished] = useState<FinishedNotice | null>(null);
+  const dismissLastFinished = useCallback(() => setLastFinished(null), []);
 
   const refreshSession = useCallback(async () => {
     const s = await clientApi.session();
@@ -121,6 +133,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
         setList((prev) => {
           const next = prev.filter((t) => t.id !== task.id);
           if (task.state === "done" || task.state === "cancelled" || task.state === "error") {
+            setLastFinished({
+              id: task.id,
+              type: task.type || task.phase || "task",
+              state: task.state,
+              error: task.message,
+              track: task.track,
+            });
             return next;
           }
           return [...next, task];
@@ -161,6 +180,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
       aiTasks,
       indexingPaused,
       error,
+      lastFinished,
+      dismissLastFinished,
       refreshSession,
       refreshLocations,
       setIndexingPaused,
@@ -175,6 +196,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
       aiTasks,
       indexingPaused,
       error,
+      lastFinished,
+      dismissLastFinished,
       refreshSession,
       refreshLocations,
     ],

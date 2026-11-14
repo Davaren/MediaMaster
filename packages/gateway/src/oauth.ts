@@ -336,7 +336,7 @@ export function upsertAccountFromIdentity(
     profileId,
     JSON.stringify({
       theme: "system",
-      hideLiveCompanions: false,
+      hideLiveCompanions: true,
       scanOnLoad: false,
       watchEnabled: true,
       viewMode: "grid",
