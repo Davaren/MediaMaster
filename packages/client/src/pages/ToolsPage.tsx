@@ -3,6 +3,7 @@ import { Link, NavLink, useNavigate, useParams } from "react-router-dom";
 import type { LocationSummary } from "@mediamaster/shared/browser";
 import { EnhanceSwapPanel } from "../components/EnhanceSwapPanel";
 import { isPhoneBackupLocation } from "../components/FolderList";
+import { RepairWizardPanel } from "../components/RepairWizardPanel";
 import { useAssistant } from "../assistantSession";
 import { useApp } from "../state";
 import { clientApi } from "../api";
@@ -137,7 +138,7 @@ export function ToolsPage() {
   const [straightenIds, setStraightenIds] = useState("");
   const [msg, setMsg] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
-  const [analyzeCaptions, setAnalyzeCaptions] = useState(false);
+  const [analyzeCaptions, setAnalyzeCaptions] = useState(true);
   const [analyzeNsfw, setAnalyzeNsfw] = useState(true);
   const [analyzeTags, setAnalyzeTags] = useState(true);
   const [analyzeFaces, setAnalyzeFaces] = useState(true);
@@ -222,23 +223,7 @@ export function ToolsPage() {
           ) : null}
 
           {tool === "repair" ? (
-            <section className="panel">
-              <h2 className="section-title">Repair scan</h2>
-              <p className="helper-text">Re-encode photos in place (.bak first). Runs as a catalogue task.</p>
-              <button
-                type="button"
-                className="btn primary"
-                disabled={!loc}
-                onClick={() =>
-                  void clientApi
-                    .repairScan(loc)
-                    .then((r) => setMsg(`Repair scan started: ${r.task.id}`))
-                    .catch((e: Error) => setErr(e.message))
-                }
-              >
-                Start repair scan
-              </button>
-            </section>
+            <RepairWizardPanel locationId={loc} onMessage={setMsg} onError={setErr} />
           ) : null}
 
           {tool === "straighten" ? (

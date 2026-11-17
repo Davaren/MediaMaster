@@ -23,7 +23,7 @@ export function VideoPlaybackBar({
   videoRef,
   mediaKey,
   showRate = true,
-  rates = [0.5, 0.75, 1, 1.25, 1.5, 2],
+  rates = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 2],
   onRateChange,
 }: Props) {
   const [playing, setPlaying] = useState(false);

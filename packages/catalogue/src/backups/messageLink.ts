@@ -34,6 +34,7 @@ export function linkMessageAttachments(
   let updated = 0;
   updated += linkIosSms(db, backupRoot, decrypt);
   updated += linkAndroidMms(db, mediaRoot);
+  updated += linkWhatsAppMedia(db, mediaRoot);
   return { updated };
 }
 
@@ -294,6 +295,80 @@ function linkAndroidMms(db: CatalogDb, mediaRoot: string): number {
     return 0;
   } finally {
     sms.close();
+  }
+}
+
+/** Best-effort link WhatsApp media files already classified as messages. */
+function linkWhatsAppMedia(db: CatalogDb, mediaRoot: string): number {
+  const candidates = [
+    path.join(mediaRoot, "data", "com.whatsapp", "databases", "msgstore.db"),
+    path.join(mediaRoot, "apps", "com.whatsapp", "db", "msgstore.db"),
+    path.join(mediaRoot, "msgstore.db"),
+  ];
+  let dbPath = candidates.find((p) => fs.existsSync(p));
+  if (!dbPath) dbPath = findFileNamed(mediaRoot, "msgstore.db") || undefined;
+  if (!dbPath) return 0;
+  let wa: Database.Database;
+  try {
+    wa = new Database(dbPath, { readonly: true, fileMustExist: true });
+  } catch {
+    return 0;
+  }
+  try {
+    let updated = 0;
+    const update = db.prepare(`
+      UPDATE file SET message_chat_id = @chat, message_id = @mid
+      WHERE backup_source = 'messages'
+        AND (
+          lower(name) = lower(@needle)
+          OR lower(replace(COALESCE(origin_path,''), '\\', '/')) LIKE '%' || lower(@needle)
+        )
+        AND (message_chat_id IS NULL OR message_chat_id = '' OR message_chat_id LIKE 'wa:%')
+    `);
+    if (tableExists(wa, "message_media") && tableExists(wa, "message")) {
+      const rows = wa
+        .prepare(
+          `SELECT mm.message_row_id AS mid, mm.file_path AS file_path, mm.media_name AS media_name,
+                  m.chat_row_id AS chat
+           FROM message_media mm
+           JOIN message m ON m._id = mm.message_row_id
+           WHERE m.chat_row_id IS NOT NULL`,
+        )
+        .all() as Array<{
+        mid: number;
+        file_path: string | null;
+        media_name: string | null;
+        chat: number;
+      }>;
+      for (const row of rows) {
+        const needle = row.media_name || (row.file_path ? path.basename(row.file_path) : "");
+        if (!needle) continue;
+        updated += update.run({
+          chat: `wa:${row.chat}`,
+          mid: `wa:msg:${row.mid}`,
+          needle,
+        }).changes;
+      }
+    } else if (tableExists(wa, "messages")) {
+      const rows = wa
+        .prepare(
+          `SELECT _id AS mid, key_remote_jid AS jid, media_name AS media_name
+           FROM messages WHERE media_name IS NOT NULL AND media_name != ''`,
+        )
+        .all() as Array<{ mid: number; jid: string; media_name: string }>;
+      for (const row of rows) {
+        updated += update.run({
+          chat: `wa:${encodeURIComponent(row.jid)}`,
+          mid: `wa:msg:${row.mid}`,
+          needle: row.media_name,
+        }).changes;
+      }
+    }
+    return updated;
+  } catch {
+    return 0;
+  } finally {
+    wa.close();
   }
 }
 

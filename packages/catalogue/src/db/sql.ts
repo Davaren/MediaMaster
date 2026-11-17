@@ -134,6 +134,16 @@ CREATE TABLE IF NOT EXISTS edit_project (
   has_edits INTEGER NOT NULL DEFAULT 0,
   updated_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS secure_vault (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  catalog_id TEXT NOT NULL,
+  salt BLOB NOT NULL,
+  wrapped_dek TEXT NOT NULL,
+  kdf_n INTEGER NOT NULL,
+  kdf_r INTEGER NOT NULL,
+  kdf_p INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
+);
 `;
 
 export const REGISTRY_SCHEMA = `

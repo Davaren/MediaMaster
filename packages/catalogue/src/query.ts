@@ -68,24 +68,40 @@ export function queryCatalog(
     where.push("kind = ?");
     params.push(filter.kind);
   }
-  if (filter.text) {
-    where.push("(name LIKE ? OR relative_path LIKE ?)");
-    const q = `%${filter.text}%`;
-    params.push(q, q);
-  }
 
+  const textQ = filter.text?.trim() || "";
   // Default union preserves prior personIds API; NL sets personMatch=all for "and" queries.
   const personMatch = filter.personMatch ?? "any";
   const personFileIds = filter.personIds?.length
     ? fileIdsForPersonFilter(catalogDb, overlayDb, filter.personIds, personMatch)
     : null;
-  if (personFileIds && personFileIds.size === 0) {
+  // Bare name search keeps text alongside personIds → person ∪ caption/tag/name.
+  // People-only queries (no text) still short-circuit on empty person hits.
+  if (personFileIds && personFileIds.size === 0 && !textQ) {
     return { items: [], total: 0, revision: currentRevision(catalogDb) };
   }
+
+  const broadTextIds = textQ
+    ? fileIdsMatchingBroadText(catalogDb, overlayDb, textQ)
+    : null;
+  let candidateIds: Set<string> | null = null;
+  if (broadTextIds && personFileIds) {
+    candidateIds = new Set(broadTextIds);
+    for (const id of personFileIds) candidateIds.add(id);
+  } else if (broadTextIds) {
+    candidateIds = broadTextIds;
+  } else if (personFileIds) {
+    candidateIds = personFileIds;
+  }
+  if (candidateIds && candidateIds.size === 0) {
+    return { items: [], total: 0, revision: currentRevision(catalogDb) };
+  }
+
   // SQLite default variable limit is 999; leave room for other WHERE params.
-  const personIdSqlOk = personFileIds != null && personFileIds.size > 0 && personFileIds.size <= 900;
-  if (personIdSqlOk) {
-    const ids = [...personFileIds];
+  const candidateSqlOk =
+    candidateIds != null && candidateIds.size > 0 && candidateIds.size <= 900;
+  if (candidateSqlOk) {
+    const ids = [...candidateIds!];
     where.push(`id IN (${ids.map(() => "?").join(",")})`);
     params.push(...ids);
   }
@@ -114,8 +130,8 @@ export function queryCatalog(
 
   const lookups = loadQueryLookups(catalogDb, overlayDb);
   let items = rows.map((r) => toSummary(catalogId, r, lookups));
-  if (personFileIds && !personIdSqlOk) {
-    items = items.filter((i) => personFileIds.has(i.id));
+  if (candidateIds && !candidateSqlOk) {
+    items = items.filter((i) => candidateIds!.has(i.id));
   }
 
   // Album membership filter
@@ -254,6 +270,17 @@ export function queryCatalog(
     items.sort((a, b) => (b.rating ?? 0) - (a.rating ?? 0));
   }
 
+  // Broad free-text: rank person > exact tag > caption contains > name/path, then keep prior order.
+  if (textQ) {
+    const ranked = items.map((item, index) => ({
+      item,
+      index,
+      rank: textRelevanceRank(item, textQ, personFileIds),
+    }));
+    ranked.sort((a, b) => a.rank - b.rank || a.index - b.index);
+    items = ranked.map((r) => r.item);
+  }
+
   const total = items.length;
   const page = items.slice(offset, offset + limit);
 
@@ -276,6 +303,70 @@ export function queryCatalog(
       ? { reset: false }
       : {}),
   };
+}
+
+/** Name/path contains, caption contains, or exact tag (user / accepted / llm). */
+function fileIdsMatchingBroadText(
+  catalogDb: CatalogDb,
+  overlayDb: CatalogDb | null,
+  text: string,
+): Set<string> {
+  const ids = new Set<string>();
+  const like = `%${text}%`;
+  for (const row of catalogDb
+    .prepare(
+      `SELECT id FROM file WHERE missing = 0 AND (name LIKE ? OR relative_path LIKE ?)`,
+    )
+    .all(like, like) as { id: string }[]) {
+    ids.add(row.id);
+  }
+  if (!overlayDb) return ids;
+  try {
+    for (const row of overlayDb
+      .prepare(
+        `SELECT file_id AS id FROM overlay WHERE caption IS NOT NULL AND caption LIKE ? COLLATE NOCASE`,
+      )
+      .all(like) as { id: string }[]) {
+      ids.add(row.id);
+    }
+  } catch {
+    /* overlay schema missing */
+  }
+  try {
+    for (const row of overlayDb
+      .prepare(
+        `SELECT DISTINCT file_id AS id FROM overlay_tag
+         WHERE lower(tag) = lower(?) AND kind IN ('user','accepted_scene','llm')`,
+      )
+      .all(text) as { id: string }[]) {
+      ids.add(row.id);
+    }
+  } catch {
+    /* overlay_tag missing */
+  }
+  return ids;
+}
+
+/**
+ * Lower is better: 0 person, 1 exact tag, 2 caption contains, 3 name/path contains.
+ */
+export function textRelevanceRank(
+  item: ItemSummary,
+  text: string,
+  personFileIds: Set<string> | null,
+): number {
+  const needle = text.trim().toLowerCase();
+  if (!needle) return 4;
+  if (personFileIds?.has(item.id)) return 0;
+  if (item.tags.some((t) => t.toLowerCase() === needle)) return 1;
+  if ((item.caption || "").toLowerCase().includes(needle)) return 2;
+  if (
+    item.name.toLowerCase().includes(needle) ||
+    item.relativePath.toLowerCase().includes(needle)
+  ) {
+    return 3;
+  }
+  return 4;
 }
 
 function passesOverlayFilters(

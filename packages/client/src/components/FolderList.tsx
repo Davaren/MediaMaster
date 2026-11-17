@@ -258,7 +258,8 @@ export function FolderList({
                                     faces: true,
                                     embeddings: true,
                                     tags: true,
-                                    captions: false,
+                                    // Writes only when a vision provider is configured.
+                                    captions: true,
                                   },
                                 });
                                 window.alert(`Analyze started: ${r.task.id}`);

@@ -4,6 +4,9 @@ export const WRITE_ONLY_API_KEYS: Record<string, string> = {
   captionApiKey: "captionApiKeyPtr",
   imageGenApiKey: "imageGenApiKeyPtr",
   videoGenApiKey: "videoGenApiKeyPtr",
+  awsAccessKeyId: "awsAccessKeyIdPtr",
+  awsSecretAccessKey: "awsSecretAccessKeyPtr",
+  azureFaceKey: "azureFaceKeyPtr",
 };
 
 export function scrubProfileSettingsForClient(

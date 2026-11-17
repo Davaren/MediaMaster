@@ -46,6 +46,44 @@ type Props = {
 
 const SLIDE_INTERVALS = [2, 3, 5, 10] as const;
 
+type FaceHandle = "nw" | "ne" | "sw" | "se" | "move";
+
+function clampFaceBox(box: { x: number; y: number; w: number; h: number }) {
+  const x = Math.min(1 - 0.02, Math.max(0, box.x));
+  const y = Math.min(1 - 0.02, Math.max(0, box.y));
+  const w = Math.min(1 - x, Math.max(0.02, box.w));
+  const h = Math.min(1 - y, Math.max(0.02, box.h));
+  return { x, y, w, h };
+}
+
+function applyFaceHandle(
+  orig: { x: number; y: number; w: number; h: number },
+  handle: FaceHandle,
+  dx: number,
+  dy: number,
+) {
+  let { x, y, w, h } = orig;
+  if (handle === "move") {
+    return clampFaceBox({ x: x + dx, y: y + dy, w, h });
+  }
+  let x0 = x;
+  let y0 = y;
+  let x1 = x + w;
+  let y1 = y + h;
+  if (handle.includes("w")) x0 += dx;
+  if (handle.includes("e")) x1 += dx;
+  if (handle.includes("n")) y0 += dy;
+  if (handle.includes("s")) y1 += dy;
+  const nextX = Math.min(x0, x1);
+  const nextY = Math.min(y0, y1);
+  return clampFaceBox({
+    x: nextX,
+    y: nextY,
+    w: Math.abs(x1 - x0),
+    h: Math.abs(y1 - y0),
+  });
+}
+
 export function Viewer({
   items,
   index,
@@ -107,10 +145,23 @@ export function Viewer({
   const [taggingPerson, setTaggingPerson] = useState(false);
   const [personTagError, setPersonTagError] = useState<string | null>(null);
   const [selectedFaceId, setSelectedFaceId] = useState<string | null>(null);
+  const [assignFaceOpen, setAssignFaceOpen] = useState(false);
   const [dragBox, setDragBox] = useState<{ x0: number; y0: number; x1: number; y1: number } | null>(
     null,
   );
+  const [faceBoxDrag, setFaceBoxDrag] = useState<{
+    faceId: string;
+    handle: FaceHandle;
+    startX: number;
+    startY: number;
+    orig: { x: number; y: number; w: number; h: number };
+  } | null>(null);
   const imageWrapRef = useRef<HTMLDivElement | null>(null);
+  const faceBoxDragRef = useRef(faceBoxDrag);
+  faceBoxDragRef.current = faceBoxDrag;
+  const facesRef = useRef(faces);
+  facesRef.current = faces;
+  const faceMovedRef = useRef(false);
   const [slideshow, setSlideshow] = useState(false);
   const [slideSec, setSlideSec] = useState<(typeof SLIDE_INTERVALS)[number]>(3);
   const [playingLive, setPlayingLive] = useState(playLive);
@@ -159,6 +210,8 @@ export function Viewer({
     const preparing =
       item.kind === "video" ? window.setTimeout(() => setShowPreparing(true), 400) : undefined;
     setSelectedFaceId(null);
+    setAssignFaceOpen(false);
+    setFaceBoxDrag(null);
     setDragBox(null);
     setTaggingPerson(false);
     setPersonTagError(null);
@@ -211,6 +264,14 @@ export function Viewer({
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
       if (e.key === "Escape") {
+        if (assignFaceOpen) {
+          setAssignFaceOpen(false);
+          return;
+        }
+        if (selectedFaceId) {
+          setSelectedFaceId(null);
+          return;
+        }
         persistVideoTime();
         onClose();
       }
@@ -240,7 +301,11 @@ export function Viewer({
         setShowInfo(true);
         tagInputRef.current?.focus();
       }
-      if (e.key.toLowerCase() === "a" && item?.kind === "photo" && canEdit) {
+      if (
+        e.key.toLowerCase() === "a" &&
+        (item?.kind === "photo" || item?.kind === "video") &&
+        canEdit
+      ) {
         setAnalyzeNote("Starting analysis…");
         void clientApi
           .analyzeFiles([item])
@@ -256,7 +321,84 @@ export function Viewer({
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [index, items, onClose, onIndex, item, playingLive, canEdit, scopeIds]);
+  }, [
+    index,
+    items,
+    onClose,
+    onIndex,
+    item,
+    playingLive,
+    canEdit,
+    scopeIds,
+    assignFaceOpen,
+    selectedFaceId,
+  ]);
+
+  useEffect(() => {
+    if (!faceBoxDrag) return;
+    function onMove(e: PointerEvent) {
+      const drag = faceBoxDragRef.current;
+      const wrap = imageWrapRef.current;
+      if (!drag || !wrap) return;
+      const rect = wrap.getBoundingClientRect();
+      if (rect.width < 1 || rect.height < 1) return;
+      const x = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
+      const y = Math.min(1, Math.max(0, (e.clientY - rect.top) / rect.height));
+      const dx = x - drag.startX;
+      const dy = y - drag.startY;
+      if (drag.handle === "move" && !faceMovedRef.current) {
+        if (Math.hypot(dx, dy) < 0.008) return;
+        faceMovedRef.current = true;
+        setAssignFaceOpen(false);
+      } else if (drag.handle !== "move") {
+        faceMovedRef.current = true;
+      }
+      const next = applyFaceHandle(drag.orig, drag.handle, dx, dy);
+      setFaces((prev) =>
+        prev.map((f) => (f.id === drag.faceId ? { ...f, ...next } : f)),
+      );
+    }
+    function onUp() {
+      const drag = faceBoxDragRef.current;
+      const moved = faceMovedRef.current;
+      setFaceBoxDrag(null);
+      if (!drag || !item) return;
+      if (!moved) {
+        // Treat as a click: open assign dialog without committing a no-op move.
+        setSelectedFaceId(drag.faceId);
+        setAssignFaceOpen(true);
+        return;
+      }
+      const face = facesRef.current.find((f) => f.id === drag.faceId);
+      if (!face) return;
+      const next = { x: face.x, y: face.y, w: face.w, h: face.h };
+      const unchanged =
+        Math.abs(next.x - drag.orig.x) < 1e-6 &&
+        Math.abs(next.y - drag.orig.y) < 1e-6 &&
+        Math.abs(next.w - drag.orig.w) < 1e-6 &&
+        Math.abs(next.h - drag.orig.h) < 1e-6;
+      if (unchanged) return;
+      void clientApi
+        .updateFaceBox({
+          faceId: drag.faceId,
+          catalogId: face.catalogId || item.catalogId,
+          ...next,
+        })
+        .catch(() => {
+          setFaces((prev) =>
+            prev.map((f) => (f.id === drag.faceId ? { ...f, ...drag.orig } : f)),
+          );
+        });
+    }
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+    return () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+    };
+  }, [faceBoxDrag, item]);
 
   function persistVideoTime() {
     const el = videoRef.current;
@@ -450,13 +592,17 @@ export function Viewer({
           <button type="button" className="btn" onClick={() => setShowInfo((v) => !v)}>
             Info
           </button>
-          {item.kind === "photo" ? (
+          {item.kind === "photo" || item.kind === "video" ? (
             <>
               {canEdit ? (
                 <button
                   type="button"
                   className="btn"
-                  title="Scan this photo for faces, tags, and captions"
+                  title={
+                    item.kind === "video"
+                      ? "Scan video frames for faces, tags, and captions"
+                      : "Scan this photo for faces, tags, and captions"
+                  }
                   onClick={() => {
                     setAnalyzeNote("Starting analysis…");
                     void clientApi
@@ -468,54 +614,61 @@ export function Viewer({
                   Analyze
                 </button>
               ) : null}
-              <button
-                type="button"
-                className="btn"
-                title="Find similar photos"
-                onClick={() => {
-                  void clientApi
-                    .findSimilar(item.id, item.catalogId)
-                    .then((r) => {
-                      const ids = [item.id, ...r.fileIds.filter((id) => id !== item.id)].slice(0, 24);
-                      if (ids.length < 2) {
-                        setAnalyzeNote("No similar photos indexed yet");
-                        return;
-                      }
-                      onClose();
-                      navigate(`/compare?ids=${encodeURIComponent(ids.join(","))}`);
-                    })
-                    .catch((err: Error) => setAnalyzeNote(err.message));
-                }}
-              >
-                Similar
-              </button>
-              <button type="button" className="btn" onClick={() => setShowFaces((v) => !v)}>
-                {showFaces ? "Hide faces" : "Faces"}
-              </button>
-              {canEdit ? (
-                <button
-                  type="button"
-                  className="btn"
-                  onClick={() => setAnnotateMode((v) => !v)}
-                  aria-pressed={annotateMode}
-                >
-                  {annotateMode ? "Stop draw" : "Draw face"}
-                </button>
-              ) : null}
-              {canEdit ? (
-                <button
-                  type="button"
-                  className="btn"
-                  title="Tag someone even when their face is not visible"
-                  onClick={() => {
-                    setShowInfo(true);
-                    setTaggingPerson(true);
-                    setPersonTagError(null);
-                  }}
-                  aria-pressed={taggingPerson}
-                >
-                  Tag person
-                </button>
+              {item.kind === "photo" ? (
+                <>
+                  <button
+                    type="button"
+                    className="btn"
+                    title="Find similar photos"
+                    onClick={() => {
+                      void clientApi
+                        .findSimilar(item.id, item.catalogId)
+                        .then((r) => {
+                          const ids = [item.id, ...r.fileIds.filter((id) => id !== item.id)].slice(
+                            0,
+                            24,
+                          );
+                          if (ids.length < 2) {
+                            setAnalyzeNote("No similar photos indexed yet");
+                            return;
+                          }
+                          onClose();
+                          navigate(`/compare?ids=${encodeURIComponent(ids.join(","))}`);
+                        })
+                        .catch((err: Error) => setAnalyzeNote(err.message));
+                    }}
+                  >
+                    Similar
+                  </button>
+                  <button type="button" className="btn" onClick={() => setShowFaces((v) => !v)}>
+                    {showFaces ? "Hide faces" : "Faces"}
+                  </button>
+                  {canEdit ? (
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => setAnnotateMode((v) => !v)}
+                      aria-pressed={annotateMode}
+                    >
+                      {annotateMode ? "Stop draw" : "Draw face"}
+                    </button>
+                  ) : null}
+                  {canEdit ? (
+                    <button
+                      type="button"
+                      className="btn"
+                      title="Tag someone even when their face is not visible"
+                      onClick={() => {
+                        setShowInfo(true);
+                        setTaggingPerson(true);
+                        setPersonTagError(null);
+                      }}
+                      aria-pressed={taggingPerson}
+                    >
+                      Tag person
+                    </button>
+                  ) : null}
+                </>
               ) : null}
             </>
           ) : null}
@@ -524,6 +677,18 @@ export function Viewer({
               {showEnhance ? "Hide AI" : "Enhance / Swap"}
             </button>
           ) : null}
+          <button
+            type="button"
+            className="btn"
+            title="Download original file"
+            onClick={() => {
+              const variant =
+                item.kind === "photo" && showEdited && item.hasEdits ? "edited" : "original";
+              clientApi.downloadMedia(item.id, item.name, variant);
+            }}
+          >
+            Download
+          </button>
           <button
             type="button"
             className="btn"
@@ -551,9 +716,11 @@ export function Viewer({
         </div>
       </div>
       <div
+        className="viewer-body"
         style={{
           display: "grid",
-          gridTemplateColumns: showInfo ? "1fr 300px" : "1fr",
+          gridTemplateColumns: showInfo ? "minmax(0, 1fr) 300px" : "minmax(0, 1fr)",
+          gridTemplateRows: showEnhance ? "minmax(0, 1fr) auto" : "minmax(0, 1fr)",
           flex: 1,
           minHeight: 0,
         }}
@@ -566,7 +733,7 @@ export function Viewer({
           }}
           onPointerDown={(e) => {
             const target = e.target as HTMLElement;
-            if (target.closest("video, audio, .viewer-video-controls, button, input, select, a")) {
+            if (target.closest("audio, .viewer-video-controls, button, input, select, a")) {
               return;
             }
             dragging.current = { x: e.clientX - offset.x, y: e.clientY - offset.y };
@@ -587,28 +754,43 @@ export function Viewer({
               ) : showPreparing && videoPhase === "loading" ? (
                 <p style={{ color: "var(--muted)" }}>Preparing video for playback…</p>
               ) : null}
-              <video
-                key={item.id}
-                ref={videoRef}
-                src={src}
-                autoPlay
-                playsInline
-                onLoadedMetadata={() => {
-                  const el = videoRef.current;
-                  if (!el) return;
-                  el.playbackRate = playbackRate;
-                  const resume = loadVideoResume(item.id);
-                  if (resume != null && resume < (el.duration || Infinity)) {
-                    el.currentTime = resume;
-                  }
-                }}
-                onPause={() => persistVideoTime()}
-                onLoadedData={() => setVideoPhase("ready")}
-                onError={() => {
-                  if (videoRef.current?.error?.code === 1) return;
-                  setVideoPhase("error");
-                }}
-              />
+              <div className="viewer-video-viewport">
+                <div
+                  className="viewer-video-zoom"
+                  style={{ transform: `translate(${offset.x}px, ${offset.y}px) scale(${scale})` }}
+                >
+                  <video
+                    key={item.id}
+                    ref={videoRef}
+                    src={src}
+                    autoPlay
+                    playsInline
+                    onLoadedMetadata={() => {
+                      const el = videoRef.current;
+                      if (!el) return;
+                      el.playbackRate = playbackRate;
+                      const resume = loadVideoResume(item.id);
+                      if (resume != null && resume < (el.duration || Infinity)) {
+                        el.currentTime = resume;
+                      }
+                    }}
+                    onPause={() => persistVideoTime()}
+                    onLoadedData={() => setVideoPhase("ready")}
+                    onError={() => {
+                      if (videoRef.current?.error?.code === 1) return;
+                      setVideoPhase("error");
+                    }}
+                    onDoubleClick={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      const el = videoRef.current;
+                      if (!el) return;
+                      if (el.paused || el.ended) void el.play().catch(() => undefined);
+                      else el.pause();
+                    }}
+                  />
+                </div>
+              </div>
               {videoPhase !== "error" ? (
                 <VideoPlaybackBar
                   videoRef={videoRef}
@@ -726,19 +908,34 @@ export function Viewer({
               {showPreparing && videoPhase === "loading" ? (
                 <p style={{ color: "var(--muted)" }}>Preparing Live Photo…</p>
               ) : null}
-              <video
-                key={`${item.id}-live`}
-                ref={videoRef}
-                src={motionSrc}
-                autoPlay
-                playsInline
-                onLoadedData={() => setVideoPhase("ready")}
-                onEnded={() => setPlayingLive(false)}
-                onError={() => {
-                  if (videoRef.current?.error?.code === 1) return;
-                  setVideoPhase("error");
-                }}
-              />
+              <div className="viewer-video-viewport">
+                <div
+                  className="viewer-video-zoom"
+                  style={{ transform: `translate(${offset.x}px, ${offset.y}px) scale(${scale})` }}
+                >
+                  <video
+                    key={`${item.id}-live`}
+                    ref={videoRef}
+                    src={motionSrc}
+                    autoPlay
+                    playsInline
+                    onLoadedData={() => setVideoPhase("ready")}
+                    onEnded={() => setPlayingLive(false)}
+                    onError={() => {
+                      if (videoRef.current?.error?.code === 1) return;
+                      setVideoPhase("error");
+                    }}
+                    onDoubleClick={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      const el = videoRef.current;
+                      if (!el) return;
+                      if (el.paused || el.ended) void el.play().catch(() => undefined);
+                      else el.pause();
+                    }}
+                  />
+                </div>
+              </div>
               {videoPhase !== "error" ? (
                 <VideoPlaybackBar
                   videoRef={videoRef}
@@ -800,39 +997,89 @@ export function Viewer({
                 draggable={false}
               />
               {showFaces && item.kind === "photo"
-                ? faces.map((f, faceIndex) => (
-                    <button
-                      key={f.id}
-                      type="button"
-                      className="face-box"
-                      title={f.personName || "Unassigned"}
-                      aria-label={`Face ${faceIndex + 1}${f.personName ? `, ${f.personName}` : ", unassigned"}`}
-                      aria-pressed={selectedFaceId === f.id}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setSelectedFaceId((id) => (id === f.id ? null : f.id));
-                      }}
-                      style={{
-                        position: "absolute",
-                        left: `${f.x * 100}%`,
-                        top: `${f.y * 100}%`,
-                        width: `${f.w * 100}%`,
-                        height: `${f.h * 100}%`,
-                        border: selectedFaceId === f.id ? "2px solid #5b9cff" : "2px solid #f5c542",
-                        background: "transparent",
-                        cursor: "pointer",
-                        padding: 0,
-                        boxSizing: "border-box",
-                        zIndex: selectedFaceId === f.id ? 3 : 1,
-                      }}
-                    >
-                      <span className="face-box-label">
-                        {f.personName || (faces.length > 1 ? `Face ${faceIndex + 1}` : "Unassigned")}
-                      </span>
-                    </button>
-                  ))
+                ? faces.map((f, faceIndex) => {
+                    const selected = selectedFaceId === f.id;
+                    const handles: FaceHandle[] = ["nw", "ne", "sw", "se"];
+                    return (
+                      <div
+                        key={f.id}
+                        className={`face-box${selected ? " face-box--selected" : ""}`}
+                        title={f.personName || "Unassigned"}
+                        style={{
+                          position: "absolute",
+                          left: `${f.x * 100}%`,
+                          top: `${f.y * 100}%`,
+                          width: `${f.w * 100}%`,
+                          height: `${f.h * 100}%`,
+                          border: selected ? "2px solid #5b9cff" : "2px solid #f5c542",
+                          background: "transparent",
+                          boxSizing: "border-box",
+                          zIndex: selected || faceBoxDrag?.faceId === f.id ? 3 : 1,
+                        }}
+                      >
+                        <button
+                          type="button"
+                          className="face-box-hit"
+                          aria-label={`Face ${faceIndex + 1}${f.personName ? `, ${f.personName}` : ", unassigned"}`}
+                          aria-pressed={selected}
+                          onPointerDown={(e) => {
+                            if (annotateMode) return;
+                            if ((e.target as HTMLElement).closest(".face-box-handle")) return;
+                            e.preventDefault();
+                            e.stopPropagation();
+                            const rect = imageWrapRef.current?.getBoundingClientRect();
+                            if (!rect || rect.width < 1 || rect.height < 1) return;
+                            const x = (e.clientX - rect.left) / rect.width;
+                            const y = (e.clientY - rect.top) / rect.height;
+                            faceMovedRef.current = false;
+                            setSelectedFaceId(f.id);
+                            if (!canEdit) {
+                              setAssignFaceOpen(true);
+                              return;
+                            }
+                            setFaceBoxDrag({
+                              faceId: f.id,
+                              handle: "move",
+                              startX: x,
+                              startY: y,
+                              orig: { x: f.x, y: f.y, w: f.w, h: f.h },
+                            });
+                          }}
+                        />
+                        <span className="face-box-label">
+                          {f.personName || (faces.length > 1 ? `Face ${faceIndex + 1}` : "Unassigned")}
+                        </span>
+                        {canEdit
+                          ? handles.map((handle) => (
+                              <span
+                                key={handle}
+                                className={`face-box-handle face-box-handle--${handle}`}
+                                onPointerDown={(e) => {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  const rect = imageWrapRef.current?.getBoundingClientRect();
+                                  if (!rect || rect.width < 1 || rect.height < 1) return;
+                                  const x = (e.clientX - rect.left) / rect.width;
+                                  const y = (e.clientY - rect.top) / rect.height;
+                                  faceMovedRef.current = false;
+                                  setAssignFaceOpen(false);
+                                  setSelectedFaceId(f.id);
+                                  setFaceBoxDrag({
+                                    faceId: f.id,
+                                    handle,
+                                    startX: x,
+                                    startY: y,
+                                    orig: { x: f.x, y: f.y, w: f.w, h: f.h },
+                                  });
+                                }}
+                              />
+                            ))
+                          : null}
+                      </div>
+                    );
+                  })
                 : null}
-              {showFaces && selectedFace && canEdit ? (
+              {showFaces && selectedFace && canEdit && assignFaceOpen ? (
                 <FaceAssignDialog
                   faceIds={[selectedFace.id]}
                   representativeFaceId={selectedFace.id}
@@ -859,19 +1106,22 @@ export function Viewer({
                       ? selectedFace.personName ?? ""
                       : ""
                   }
-                  onDeleteAnnotation={
-                    selectedFace.origin === "manual"
-                      ? async () => {
-                          await clientApi.deleteManualFace({
-                            faceId: selectedFace.id,
-                            catalogId: selectedFace.catalogId || item.catalogId,
-                          });
-                        }
-                      : undefined
-                  }
-                  onClose={() => setSelectedFaceId(null)}
+                  onDeleteAnnotation={async () => {
+                    await clientApi.deleteManualFace({
+                      faceId: selectedFace.id,
+                      catalogId: selectedFace.catalogId || item.catalogId,
+                    });
+                  }}
+                  onClose={() => {
+                    setAssignFaceOpen(false);
+                    setSelectedFaceId(null);
+                  }}
                   onAssigned={() => {
-                    void refreshFacesAndPeople().then(() => setSelectedFaceId(null));
+                    // Dismiss first — waiting on refresh left the dialog open while
+                    // face props flipped from "suggested" → "assigned" (visible jump).
+                    setAssignFaceOpen(false);
+                    setSelectedFaceId(null);
+                    void refreshFacesAndPeople().catch(() => undefined);
                   }}
                 />
               ) : null}
@@ -909,12 +1159,27 @@ export function Viewer({
           ) : null}
         </div>
         {showEnhance && (item.kind === "photo" || item.kind === "video") ? (
-          <div style={{ margin: "0.75rem", overflow: "auto", maxHeight: "50vh" }}>
+          <div
+            style={{
+              gridColumn: 1,
+              margin: "0 0.75rem 0.75rem",
+              overflow: "auto",
+              maxHeight: "40vh",
+            }}
+          >
             <EnhanceSwapPanel item={item} onClose={() => setShowEnhance(false)} />
           </div>
         ) : null}
         {showInfo ? (
-          <aside className="panel" style={{ margin: "0.75rem", overflow: "auto" }}>
+          <aside
+            className="panel"
+            style={{
+              gridColumn: showInfo ? 2 : undefined,
+              gridRow: "1 / -1",
+              margin: "0.75rem",
+              overflow: "auto",
+            }}
+          >
             <h2 style={{ fontSize: "1rem", marginTop: 0 }}>{messages.technicalInfo}</h2>
             {messageLocationId ? (
               <p>
@@ -964,7 +1229,12 @@ export function Viewer({
               ))}
             </select>
             <label>{messages.caption}</label>
-            <input value={caption} disabled={!canEdit} onChange={(e) => setCaption(e.target.value)} />
+            <textarea
+              value={caption}
+              disabled={!canEdit}
+              rows={4}
+              onChange={(e) => setCaption(e.target.value)}
+            />
             {suggestedTags.length ? (
               <div style={{ marginBottom: "0.5rem" }}>
                 <div style={{ fontSize: "0.85rem", color: "var(--muted)" }}>Suggested tags</div>

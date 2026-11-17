@@ -279,7 +279,21 @@ export function PeoplePage() {
     try {
       await clientApi.assignFacePerson(faceId, personId);
       setMsg(label);
-      await reload();
+      const personName = people.find((p) => p.id === personId)?.name ?? null;
+      // Drop confirmed faces from review queues immediately so the row doesn't linger
+      // while reload() refetches (that was causing the list to jump/flicker).
+      setFaces((prev) => {
+        if (reviewFilter === "all") {
+          return prev.map((f) =>
+            f.id === faceId
+              ? { ...f, status: "assigned", personId, personName: personName ?? f.personName, score: null }
+              : f,
+          );
+        }
+        return prev.filter((f) => f.id !== faceId);
+      });
+      void loadBadge().catch(() => undefined);
+      void reload();
     } catch (e) {
       setMsg(e instanceof Error ? e.message : "Assign failed");
     } finally {
@@ -1213,16 +1227,35 @@ export function PeoplePage() {
                     <button
                       type="button"
                       className="btn primary"
-                      onClick={() =>
+                      onClick={() => {
+                        const ids = g.faces
+                          .filter((f) => f.source === "onnx")
+                          .map((f) => f.id);
                         void Promise.all(
-                          g.faces
-                            .filter((f) => f.source === "onnx")
-                            .map((f) => clientApi.assignFacePerson(f.id, g.personId)),
+                          ids.map((id) => clientApi.assignFacePerson(id, g.personId)),
                         ).then(() => {
                           setMsg(`Confirmed ${g.personName}`);
+                          const idSet = new Set(ids);
+                          setFaces((prev) => {
+                            if (reviewFilter === "all") {
+                              return prev.map((f) =>
+                                idSet.has(f.id)
+                                  ? {
+                                      ...f,
+                                      status: "assigned",
+                                      personId: g.personId,
+                                      personName: g.personName,
+                                      score: null,
+                                    }
+                                  : f,
+                              );
+                            }
+                            return prev.filter((f) => !idSet.has(f.id));
+                          });
+                          void loadBadge().catch(() => undefined);
                           return reload();
-                        })
-                      }
+                        });
+                      }}
                     >
                       Confirm all
                     </button>

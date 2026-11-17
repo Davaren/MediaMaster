@@ -103,6 +103,14 @@ export type AssistantSelectedMedia = {
   captureTime?: number | null;
 };
 
+/** Explicit @-mentioned filmstrip target for one chat turn. */
+export type AssistantMentionedTarget = {
+  kind: "library" | "generated";
+  label: string;
+  /** Library file id when kind is library. */
+  mediaId?: string;
+};
+
 /** Ambient UI context sent with each assistant chat turn. */
 export type AssistantChatContext = {
   locationId?: string;
@@ -113,6 +121,8 @@ export type AssistantChatContext = {
   hasImageTarget?: boolean;
   /** Library file id of the focused filmstrip thumb (preferred enhance/swap target). */
   focusedMediaId?: string;
+  /** Items the user @-mentioned in this message (ordered as in the prompt). */
+  mentionedTargets?: AssistantMentionedTarget[];
 };
 
 export type AssistantChatResponse = {
@@ -183,6 +193,31 @@ export function formatAssistantContext(context?: AssistantChatContext | null): s
     }
   } else if (context.hasImageTarget) {
     lines.push("An image is focused for edit/animate prompts (assistant filmstrip).");
+  }
+  const mentioned = context.mentionedTargets?.filter((m) => m.label?.trim()) ?? [];
+  if (mentioned.length) {
+    lines.push(
+      `User @-mentioned this turn (${mentioned.length}): ` +
+        mentioned
+          .slice(0, 8)
+          .map((m) => {
+            if (m.kind === "library" && m.mediaId) {
+              return `${m.label} id=${m.mediaId} (library)`;
+            }
+            return `${m.label} (generated preview)`;
+          })
+          .join("; "),
+    );
+    const primary = mentioned[mentioned.length - 1]!;
+    if (primary.kind === "library" && primary.mediaId) {
+      lines.push(
+        `Primary @-mention: ${primary.label} id=${primary.mediaId} — prefer this as enhance_photo primaryFileId / edit target unless the user names another.`,
+      );
+    } else {
+      lines.push(
+        `Primary @-mention: ${primary.label} (generated preview) — use this as the edit/animate target.`,
+      );
+    }
   }
   return lines.join("\n");
 }

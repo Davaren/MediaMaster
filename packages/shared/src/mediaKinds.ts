@@ -33,18 +33,33 @@ const VIDEO = new Set([
   ".ts",
 ]);
 
-/** Containers a browser <video> element can play directly. */
-const BROWSER_VIDEO = new Set([".mp4", ".m4v", ".mov", ".webm"]);
+/**
+ * Containers a browser <video> element can usually play directly.
+ * `.mov` is intentionally excluded: Chromium often rejects `video/quicktime`
+ * even for H.264, and iPhone `.mov` is frequently HEVC.
+ */
+const BROWSER_VIDEO = new Set([".mp4", ".m4v", ".webm"]);
 
 /**
- * AVI, MKV, WMV, 3GP, and MPEG transport streams are indexed, but browsers will
- * not decode them. HEVC (hvc1/hev1) inside .mov/.mp4 likewise needs an H.264
- * proxy on platforms without a hardware HEVC decoder.
+ * AVI, MKV, WMV, 3GP, MPEG transport streams, and QuickTime `.mov` need a
+ * browser-safe MP4 proxy. HEVC / unknown non-H.264 codecs inside `.mp4` /
+ * `.m4v` likewise need an H.264 proxy on platforms without hardware HEVC.
  */
 export function needsPlaybackTranscode(name: string, codec?: string | null): boolean {
-  if (codec === "hevc") return true;
+  if (codec === "hevc" || codec === "other") return true;
   const ext = extensionOf(name);
-  return VIDEO.has(ext) && !BROWSER_VIDEO.has(ext);
+  if (!VIDEO.has(ext)) return false;
+  if (!BROWSER_VIDEO.has(ext)) return true;
+  // Browser container but codec unknown: keep direct play (enrich / serve-time
+  // probe should fill HEVC). Explicit non-H.264 already returned above.
+  return false;
+}
+
+/** Prefer a cheap remux when the source is already H.264 in a QuickTime/MP4 family file. */
+export function prefersPlaybackRemux(name: string, codec?: string | null): boolean {
+  if (codec !== "h264") return false;
+  const ext = extensionOf(name);
+  return ext === ".mov" || ext === ".mp4" || ext === ".m4v";
 }
 
 /** HEIC/HEIF stills need a JPEG proxy; browsers will not decode them natively. */

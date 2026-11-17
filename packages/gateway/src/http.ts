@@ -1179,7 +1179,10 @@ export function createGatewayServer(deps: GatewayDeps): http.Server {
         return;
       }
 
-      if (req.method === "GET" && pathname.match(/^\/api\/locations\/[^/]+\/phone\//)) {
+      if (
+        (req.method === "GET" || req.method === "POST") &&
+        pathname.match(/^\/api\/locations\/[^/]+\/phone\//)
+      ) {
         const ctx = await requireSession(req, res);
         if (!ctx) return;
         const locationId = pathname.split("/")[3];
@@ -1194,9 +1197,15 @@ export function createGatewayServer(deps: GatewayDeps): http.Server {
         const qs = new URLSearchParams(url.searchParams);
         qs.set("profileId", ctx.session.active_profile_id);
         qs.set("locationId", locationId);
-        const r = await workers.catalogue(
-          `/catalogs/${mount.catalog_id}/phone${rest}?${qs.toString()}`,
-        );
+        const cataloguePath = `/catalogs/${mount.catalog_id}/phone${rest}?${qs.toString()}`;
+        const r =
+          req.method === "POST"
+            ? await workers.catalogue(cataloguePath, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(await readJson(req)),
+              })
+            : await workers.catalogue(cataloguePath);
         if (r.headers.get("content-type")?.includes("application/octet-stream")) {
           const buf = Buffer.from(await r.arrayBuffer());
           res.writeHead(r.status, {
@@ -1344,16 +1353,29 @@ export function createGatewayServer(deps: GatewayDeps): http.Server {
           knownRevision?: number;
         };
         const filter = body.filter ?? {};
-        let mounts = db
-          .prepare(`SELECT catalog_id FROM profile_mount WHERE profile_id = ?`)
-          .all(ctx.session.active_profile_id) as { catalog_id: string }[];
-        if (typeof filter.locationId === "string") {
-          const m = db
-            .prepare(`SELECT catalog_id FROM profile_mount WHERE id = ? AND profile_id = ?`)
-            .get(filter.locationId, ctx.session.active_profile_id) as
-            | { catalog_id: string }
-            | undefined;
-          mounts = m ? [m] : [];
+        let catalogIds: string[] = [];
+        if (filter.secureVault === true) {
+          const statusRes = await workers.catalogue("/secure-vault/status", {
+            method: "POST",
+            body: JSON.stringify({ profileId: ctx.session.active_profile_id }),
+          });
+          const status = statusRes.ok
+            ? ((await statusRes.json()) as { catalogId?: string | null })
+            : null;
+          catalogIds = status?.catalogId ? [status.catalogId] : [];
+        } else {
+          let mounts = db
+            .prepare(`SELECT catalog_id FROM profile_mount WHERE profile_id = ?`)
+            .all(ctx.session.active_profile_id) as { catalog_id: string }[];
+          if (typeof filter.locationId === "string") {
+            const m = db
+              .prepare(`SELECT catalog_id FROM profile_mount WHERE id = ? AND profile_id = ?`)
+              .get(filter.locationId, ctx.session.active_profile_id) as
+              | { catalog_id: string }
+              | undefined;
+            mounts = m ? [m] : [];
+          }
+          catalogIds = [...new Set(mounts.map((m) => m.catalog_id))];
         }
         const session = toSessionResponse(db, ctx.session);
         const knownRevision =
@@ -1363,7 +1385,7 @@ export function createGatewayServer(deps: GatewayDeps): http.Server {
         const r = await workers.catalogue("/query", {
           method: "POST",
           body: JSON.stringify({
-            catalogIds: [...new Set(mounts.map((m) => m.catalog_id))],
+            catalogIds,
             profileId: ctx.session.active_profile_id,
             filter,
             restriction: session.restriction,
@@ -1382,9 +1404,24 @@ export function createGatewayServer(deps: GatewayDeps): http.Server {
         const mounts = db
           .prepare(`SELECT catalog_id FROM profile_mount WHERE profile_id = ?`)
           .all(ctx.session.active_profile_id) as { catalog_id: string }[];
-        for (const m of mounts) {
+        const catalogIds = mounts.map((m) => m.catalog_id);
+        try {
+          const statusRes = await workers.catalogue("/secure-vault/status", {
+            method: "POST",
+            body: JSON.stringify({ profileId: ctx.session.active_profile_id }),
+          });
+          if (statusRes.ok) {
+            const status = (await statusRes.json()) as { catalogId?: string | null };
+            if (status.catalogId && !catalogIds.includes(status.catalogId)) {
+              catalogIds.push(status.catalogId);
+            }
+          }
+        } catch {
+          /* ignore */
+        }
+        for (const catalogId of catalogIds) {
           const r = await workers.catalogue(
-            `/items/${fileId}?catalogId=${encodeURIComponent(m.catalog_id)}&profileId=${encodeURIComponent(ctx.session.active_profile_id)}&restriction=${encodeURIComponent(session.restriction)}`,
+            `/items/${fileId}?catalogId=${encodeURIComponent(catalogId)}&profileId=${encodeURIComponent(ctx.session.active_profile_id)}&restriction=${encodeURIComponent(session.restriction)}`,
           );
           if (r.ok) {
             send(res, 200, await r.json());
@@ -1400,25 +1437,54 @@ export function createGatewayServer(deps: GatewayDeps): http.Server {
         if (!ctx) return;
         const fileId = pathname.split("/")[3];
         const variant = url.searchParams.get("variant") || "original";
+        const download = url.searchParams.get("download");
         const session = toSessionResponse(db, ctx.session);
         const mounts = db
           .prepare(`SELECT catalog_id FROM profile_mount WHERE profile_id = ?`)
           .all(ctx.session.active_profile_id) as { catalog_id: string }[];
-        for (const m of mounts) {
+        const catalogIds = mounts.map((m) => m.catalog_id);
+        try {
+          const statusRes = await workers.catalogue("/secure-vault/status", {
+            method: "POST",
+            body: JSON.stringify({ profileId: ctx.session.active_profile_id }),
+          });
+          if (statusRes.ok) {
+            const status = (await statusRes.json()) as { catalogId?: string | null };
+            if (status.catalogId && !catalogIds.includes(status.catalogId)) {
+              catalogIds.push(status.catalogId);
+            }
+          }
+        } catch {
+          /* ignore */
+        }
+        for (const catalogId of catalogIds) {
+          const downloadQs =
+            download === "1" || download === "true" ? `&download=${encodeURIComponent(download)}` : "";
           const upstream = await workers.catalogue(
-            `/media/${fileId}?catalogId=${encodeURIComponent(m.catalog_id)}&variant=${encodeURIComponent(variant)}&profileId=${encodeURIComponent(ctx.session.active_profile_id)}&restriction=${encodeURIComponent(session.restriction)}`,
+            `/media/${fileId}?catalogId=${encodeURIComponent(catalogId)}&variant=${encodeURIComponent(variant)}&profileId=${encodeURIComponent(ctx.session.active_profile_id)}&restriction=${encodeURIComponent(session.restriction)}${downloadQs}`,
             { headers: rangeHeaders(req) },
           );
           if (upstream.status === 404) {
             await upstream.body?.cancel().catch(() => undefined);
             continue;
           }
+          if (upstream.status === 403) {
+            const errBody = await upstream.json().catch(() => null);
+            send(res, 403, errBody ?? apiError("vault_locked", "Vault is locked"));
+            return;
+          }
           req.socket?.setTimeout(0);
           const headers: Record<string, string | number> = {
             "Content-Type": upstream.headers.get("Content-Type") || "application/octet-stream",
             "Access-Control-Allow-Origin": "*",
           };
-          for (const name of ["Content-Length", "Content-Range", "Accept-Ranges", "Cache-Control"]) {
+          for (const name of [
+            "Content-Length",
+            "Content-Range",
+            "Accept-Ranges",
+            "Cache-Control",
+            "Content-Disposition",
+          ]) {
             const value = upstream.headers.get(name);
             if (value) headers[name] = value;
           }
@@ -1457,6 +1523,7 @@ export function createGatewayServer(deps: GatewayDeps): http.Server {
         pathname.startsWith("/api/collections") ||
         pathname.startsWith("/api/smart-albums") ||
         pathname.startsWith("/api/uploads") ||
+        pathname.startsWith("/api/secure-vault") ||
         pathname.startsWith("/api/recently-deleted") ||
         pathname.startsWith("/api/search/") ||
         pathname === "/api/session/restore" ||
@@ -1470,6 +1537,10 @@ export function createGatewayServer(deps: GatewayDeps): http.Server {
         pathname === "/api/organize/send-copy/apply" ||
         pathname === "/api/organize/empty-folders" ||
         pathname === "/api/jobs/repair-scan" ||
+        pathname === "/api/jobs/repair-recover" ||
+        pathname === "/api/jobs/repair-apply" ||
+        pathname.match(/^\/api\/jobs\/repair-recover\/[^/]+\/manifest$/) !== null ||
+        pathname.match(/^\/api\/items\/[^/]+\/repair-candidate$/) !== null ||
         pathname === "/api/jobs/straighten" ||
         pathname === "/api/export/library" ||
         pathname === "/api/export/merge-backups" ||
@@ -1480,8 +1551,9 @@ export function createGatewayServer(deps: GatewayDeps): http.Server {
         (pathname.match(/^\/api\/people\/[^/]+\/similar-faces$/) !== null) ||
         (pathname.match(/^\/api\/people\/[^/]+\/avatar$/) !== null) ||
         (pathname.match(/^\/api\/items\/[^/]+$/) !== null && req.method === "PATCH") ||
-        pathname.match(/^\/api\/items\/[^/]+\/(detail|edit|export|rotate|straighten|repair|faces)$/) !==
-          null ||
+        pathname.match(
+          /^\/api\/items\/[^/]+\/(detail|edit|export|rotate|straighten|repair|faces|repair-candidate)$/,
+        ) !== null ||
         pathname.match(/^\/api\/items\/[^/]+\/edit\/revert$/) !== null ||
         pathname.match(
           /^\/api\/faces\/[^/]+\/(crop|assign|reject|unassign|matches|reviewed|include-back)$/,
@@ -1665,6 +1737,47 @@ export function createGatewayServer(deps: GatewayDeps): http.Server {
                   ? settings.cloudFaceModel.trim()
                   : captionModel) || "qwen3.8:27b";
               return { url, apiKey: captionKey, model };
+            })(),
+            cloudFaceAws: (() => {
+              const provider =
+                (typeof body.cloudFaceProvider === "string"
+                  ? body.cloudFaceProvider
+                  : typeof settings.cloudFaceProvider === "string"
+                    ? settings.cloudFaceProvider
+                    : "ollama") || "ollama";
+              if (provider !== "aws-rekognition") return undefined;
+              const region =
+                (typeof body.awsRegion === "string" && body.awsRegion.trim()
+                  ? body.awsRegion.trim()
+                  : typeof settings.awsRegion === "string"
+                    ? settings.awsRegion.trim()
+                    : "") || "";
+              const accessKeyId = readSecret(db, dataDir, stringOrNull(settings.awsAccessKeyIdPtr));
+              const secretAccessKey = readSecret(
+                db,
+                dataDir,
+                stringOrNull(settings.awsSecretAccessKeyPtr),
+              );
+              if (!region || !accessKeyId || !secretAccessKey) return undefined;
+              return { region, accessKeyId, secretAccessKey };
+            })(),
+            cloudFaceAzure: (() => {
+              const provider =
+                (typeof body.cloudFaceProvider === "string"
+                  ? body.cloudFaceProvider
+                  : typeof settings.cloudFaceProvider === "string"
+                    ? settings.cloudFaceProvider
+                    : "ollama") || "ollama";
+              if (provider !== "azure-face") return undefined;
+              const endpoint =
+                (typeof body.azureFaceEndpoint === "string" && body.azureFaceEndpoint.trim()
+                  ? body.azureFaceEndpoint.trim()
+                  : typeof settings.azureFaceEndpoint === "string"
+                    ? settings.azureFaceEndpoint.trim()
+                    : "") || "";
+              const key = readSecret(db, dataDir, stringOrNull(settings.azureFaceKeyPtr));
+              if (!endpoint || !key) return undefined;
+              return { endpoint, key };
             })(),
             nsfw: body.nsfw ?? settings.nsfwEnabled !== false,
             nsfwThreshold: body.nsfwThreshold ?? settings.nsfwThreshold,
@@ -2164,8 +2277,15 @@ export function createGatewayServer(deps: GatewayDeps): http.Server {
         const body = (await readJson(req)) as Record<string, unknown>;
         const analyzeBody: Record<string, unknown> = {};
         const profileBody: Record<string, unknown> = {};
+        // Write-only plain secret keys belong to the analyze config when their pointer variant is an
+        // analyze key — route them there so applyAnalyzeWriteOnlySecrets persists the secret pointer
+        // into deployment settings (not the profile row, which would strip orphaned pointers).
+        const isAnalyzeWriteOnlySecret = (key: string): boolean => {
+          const ptr = WRITE_ONLY_API_KEYS[key];
+          return Boolean(ptr && isAnalyzeSettingKey(ptr));
+        };
         for (const [key, value] of Object.entries(body)) {
-          if (isAnalyzeSettingKey(key) || key === "captionApiKey") analyzeBody[key] = value;
+          if (isAnalyzeSettingKey(key) || isAnalyzeWriteOnlySecret(key)) analyzeBody[key] = value;
           else profileBody[key] = value;
         }
         if (Object.keys(analyzeBody).length) {

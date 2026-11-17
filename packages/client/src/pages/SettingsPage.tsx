@@ -188,6 +188,14 @@ export function SettingsPage() {
     cloudFaceProvider: "ollama" as "ollama" | "aws-rekognition" | "azure-face",
     cloudFaceEndpoint: "",
     cloudFaceModel: "qwen3.8:27b",
+    awsRegion: "",
+    awsAccessKeyId: "",
+    awsAccessKeyIdSet: false,
+    awsSecretAccessKey: "",
+    awsSecretAccessKeySet: false,
+    azureFaceEndpoint: "",
+    azureFaceKey: "",
+    azureFaceKeySet: false,
     nsfwEnabled: true,
     nsfwThreshold: 0.7,
     videoFaceMode: "poster",
@@ -275,6 +283,14 @@ export function SettingsPage() {
           : "ollama",
       cloudFaceEndpoint: String(s.cloudFaceEndpoint || ""),
       cloudFaceModel: String(s.cloudFaceModel || "qwen3.8:27b"),
+      awsRegion: String(s.awsRegion || ""),
+      awsAccessKeyId: "",
+      awsAccessKeyIdSet: !!s.awsAccessKeyIdSet,
+      awsSecretAccessKey: "",
+      awsSecretAccessKeySet: !!s.awsSecretAccessKeySet,
+      azureFaceEndpoint: String(s.azureFaceEndpoint || ""),
+      azureFaceKey: "",
+      azureFaceKeySet: !!s.azureFaceKeySet,
       nsfwEnabled: s.nsfwEnabled !== false,
       nsfwThreshold: typeof s.nsfwThreshold === "number" ? s.nsfwThreshold : 0.7,
       videoFaceMode: String(s.videoFaceMode || "poster"),
@@ -893,11 +909,98 @@ export function SettingsPage() {
                   for clustering and People matching.
                 </p>
               </>
+            ) : aiFlags.cloudFaceProvider === "aws-rekognition" ? (
+              <>
+                <label>AWS region</label>
+                <input
+                  value={aiFlags.awsRegion}
+                  placeholder="us-east-1"
+                  aria-label="AWS region"
+                  onChange={(e) => {
+                    setAiFlags({ ...aiFlags, awsRegion: e.target.value });
+                    void saveProfilePatch({ awsRegion: e.target.value });
+                  }}
+                />
+                <label>Access key ID {aiFlags.awsAccessKeyIdSet ? "(saved)" : ""}</label>
+                <input
+                  type="password"
+                  value={aiFlags.awsAccessKeyId}
+                  placeholder={aiFlags.awsAccessKeyIdSet ? "•••••••• (leave blank to keep)" : "AKIA…"}
+                  aria-label="AWS Access Key ID"
+                  onChange={(e) => setAiFlags({ ...aiFlags, awsAccessKeyId: e.target.value })}
+                  onBlur={(e) => {
+                    if (e.target.value.trim()) {
+                      void saveProfilePatch({ awsAccessKeyId: e.target.value.trim() }).then((ok) => {
+                        if (!ok) return;
+                        setAiFlags((f) => ({ ...f, awsAccessKeyId: "", awsAccessKeyIdSet: true }));
+                      });
+                    }
+                  }}
+                />
+                <label>Secret access key {aiFlags.awsSecretAccessKeySet ? "(saved)" : ""}</label>
+                <input
+                  type="password"
+                  value={aiFlags.awsSecretAccessKey}
+                  placeholder={
+                    aiFlags.awsSecretAccessKeySet ? "•••••••• (leave blank to keep)" : "••••••••••••••••"
+                  }
+                  aria-label="AWS Secret Access Key"
+                  onChange={(e) => setAiFlags({ ...aiFlags, awsSecretAccessKey: e.target.value })}
+                  onBlur={(e) => {
+                    if (e.target.value.trim()) {
+                      void saveProfilePatch({ awsSecretAccessKey: e.target.value.trim() }).then(
+                        (ok) => {
+                          if (!ok) return;
+                          setAiFlags((f) => ({
+                            ...f,
+                            awsSecretAccessKey: "",
+                            awsSecretAccessKeySet: true,
+                          }));
+                        },
+                      );
+                    }
+                  }}
+                />
+                <p style={{ color: "var(--muted)", fontSize: "0.8rem" }}>
+                  AWS Rekognition returns face boxes and quality scores. Credentials are stored in the
+                  gateway secret store and sent to the worker at analysis time.
+                </p>
+              </>
             ) : (
-              <p style={{ color: "var(--muted)", fontSize: "0.8rem" }}>
-                AWS and Azure face APIs are not wired in this build; choose Ollama for local cloud
-                faces.
-              </p>
+              <>
+                <label>Azure Face endpoint</label>
+                <input
+                  value={aiFlags.azureFaceEndpoint}
+                  placeholder="https://{region}.api.cognitive.microsoft.com"
+                  aria-label="Azure Face endpoint"
+                  onChange={(e) => {
+                    setAiFlags({ ...aiFlags, azureFaceEndpoint: e.target.value });
+                    void saveProfilePatch({ azureFaceEndpoint: e.target.value });
+                  }}
+                />
+                <label>API key {aiFlags.azureFaceKeySet ? "(saved)" : ""}</label>
+                <input
+                  type="password"
+                  value={aiFlags.azureFaceKey}
+                  placeholder={
+                    aiFlags.azureFaceKeySet ? "•••••••• (leave blank to keep)" : "32-character key"
+                  }
+                  aria-label="Azure Face API key"
+                  onChange={(e) => setAiFlags({ ...aiFlags, azureFaceKey: e.target.value })}
+                  onBlur={(e) => {
+                    if (e.target.value.trim()) {
+                      void saveProfilePatch({ azureFaceKey: e.target.value.trim() }).then((ok) => {
+                        if (!ok) return;
+                        setAiFlags((f) => ({ ...f, azureFaceKey: "", azureFaceKeySet: true }));
+                      });
+                    }
+                  }}
+                />
+                <p style={{ color: "var(--muted)", fontSize: "0.8rem" }}>
+                  Azure Face returns face boxes and attributes. Credentials are stored in the gateway
+                  secret store and sent to the worker at analysis time.
+                </p>
+              </>
             )}
           </div>
         ) : null}

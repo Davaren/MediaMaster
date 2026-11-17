@@ -7,7 +7,7 @@ import type {
   QueryFilter,
   SmartAlbumSummary,
 } from "@mediamaster/shared/browser";
-import { clientApi } from "../api";
+import { ApiClientError, clientApi } from "../api";
 import { FolderList, isPhoneBackupLocation } from "../components/FolderList";
 import { MapPanel } from "../components/MapPanel";
 import { SearchHub } from "../components/SearchHub";
@@ -53,6 +53,12 @@ export function BrowsePage() {
   const [loadingMore, setLoadingMore] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [uploadStatus, setUploadStatus] = useState<string | null>(null);
+  const [uploadProgress, setUploadProgress] = useState<{
+    current: number;
+    total: number;
+    name: string;
+    phase: "starting" | "uploading" | "finishing" | "done";
+  } | null>(null);
   const [viewMode, setViewMode] = useState<
     "xlarge" | "large" | "medium" | "small" | "tiles" | "list" | "details"
   >("medium");
@@ -74,6 +80,44 @@ export function BrowsePage() {
 
   const isArchived = location.pathname.includes("/archived");
   const isDeleted = location.pathname.includes("/recently-deleted");
+  const isSecure = location.pathname.includes("/browse/secure");
+
+  const [secureUpload, setSecureUpload] = useState(false);
+  const [vaultStatus, setVaultStatus] = useState<{
+    configured: boolean;
+    unlocked: boolean;
+    catalogId: string | null;
+  } | null>(null);
+  const [vaultModal, setVaultModal] = useState<"setup" | "unlock" | null>(null);
+  const [vaultPassphrase, setVaultPassphrase] = useState("");
+  const [vaultConfirm, setVaultConfirm] = useState("");
+  const [vaultBusy, setVaultBusy] = useState(false);
+  const pendingSecureFiles = useRef<File[] | null>(null);
+
+  async function refreshVaultStatus() {
+    try {
+      const s = await clientApi.secureVaultStatus();
+      setVaultStatus(s);
+      return s;
+    } catch {
+      setVaultStatus(null);
+      return null;
+    }
+  }
+
+  useEffect(() => {
+    void refreshVaultStatus();
+  }, [session?.profile?.id, isSecure]);
+
+  useEffect(() => {
+    if (!isSecure) return;
+    // Drop inherited library filters when entering Vault.
+    setFilter((f) => ({
+      sort: f.sort ?? "newest",
+      kind: f.kind,
+      text: f.text,
+    }));
+  }, [isSecure]);
 
   useEffect(() => {
     const src = searchParams.get("backupSource");
@@ -94,17 +138,31 @@ export function BrowsePage() {
     });
   }, [searchParams]);
 
-  scopeRef.current = {
-    ...filter,
-    locationId,
-    albumId,
-    archived: isArchived ? "only" : undefined,
-    recentlyDeleted: isDeleted || undefined,
-    hideLiveCompanions,
-    showStackMembers,
-    limit: undefined,
-    offset: undefined,
-  };
+  scopeRef.current = isSecure
+    ? {
+        // Secure vault is a separate store — do not inherit library filters
+        // (backupSource/messages/etc. would hide every vault item).
+        sort: filter.sort ?? "newest",
+        kind: filter.kind,
+        text: filter.text,
+        secureVault: true,
+        hideLiveCompanions,
+        showStackMembers,
+        limit: undefined,
+        offset: undefined,
+      }
+    : {
+        ...filter,
+        locationId,
+        albumId,
+        archived: isArchived ? "only" : undefined,
+        recentlyDeleted: isDeleted || undefined,
+        secureVault: undefined,
+        hideLiveCompanions,
+        showStackMembers,
+        limit: undefined,
+        offset: undefined,
+      };
 
   useEffect(() => {
     void clientApi
@@ -177,6 +235,13 @@ export function BrowsePage() {
         void clientApi.setPriority(result.items.slice(0, 40).map((item) => item.id));
       } catch (e) {
         if (gen !== queryGen.current) return;
+        if (e instanceof ApiClientError && e.code === "vault_locked") {
+          setItems([]);
+          setTotal(0);
+          setErr(null);
+          setVaultModal("unlock");
+          return;
+        }
         setErr(e instanceof Error ? e.message : "Query failed");
       } finally {
         if (gen === queryGen.current) setLoading(false);
@@ -238,12 +303,15 @@ export function BrowsePage() {
 
   useEffect(() => {
     document.querySelector(".main")?.scrollTo({ top: 0 });
-    void load({ reset: true });
+    void (async () => {
+      if (isSecure) await refreshVaultStatus();
+      await load({ reset: true });
+    })();
     void loadAlbums();
     const t = setInterval(() => void load({ poll: true }), 15_000);
     return () => clearInterval(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [connected, filter, locationId, albumId, isArchived, isDeleted, hideLiveCompanions, showStackMembers]);
+  }, [connected, filter, locationId, albumId, isArchived, isDeleted, isSecure, hideLiveCompanions, showStackMembers]);
 
   useEffect(() => {
     if (viewerIndex == null || items.length >= total) return;
@@ -409,51 +477,185 @@ export function BrowsePage() {
     }
   }
 
-  async function onUploadFiles(fileList: FileList | null) {
-    if (!fileList?.length) return;
-    const loc = locations[0];
-    if (!loc) {
+  async function runUpload(selected: File[], secure: boolean) {
+    if (!selected.length) return;
+    const files = selected.map((f) => ({
+      name: f.name,
+      relativePath: f.name,
+      file: f,
+    }));
+    const targetLocationId =
+      locationId ||
+      locations.find((l) => l.kind === "folder" && !l.offline)?.id ||
+      locations.find((l) => !l.offline)?.id ||
+      locations[0]?.id;
+    if (!secure && !targetLocationId) {
       setErr("Add a folder location before uploading");
       return;
     }
-    setUploadStatus("Starting upload…");
+    setUploadStatus(null);
+    setErr(null);
+    setUploadProgress({
+      current: 0,
+      total: files.length,
+      name: files[0]?.name ?? "",
+      phase: "starting",
+    });
     try {
-      const files = [...fileList].map((f) => ({
-        name: f.name,
-        relativePath: f.name,
-        file: f,
-      }));
       const { upload } = await clientApi.startUpload({
-        locationId: loc.id,
-        albumId: albumId || null,
+        ...(secure ? { secure: true } : { locationId: targetLocationId! }),
+        albumId: secure ? null : albumId || null,
         duplicatePolicy: "skip",
         files: files.map((f) => ({ name: f.name, relativePath: f.relativePath })),
       });
+      let ok = 0;
+      let skipped = 0;
+      let failed = 0;
+      const failures: string[] = [];
       for (let i = 0; i < files.length; i++) {
-        setUploadStatus(`Uploading ${i + 1}/${files.length}: ${files[i].name}`);
+        setUploadProgress({
+          current: i,
+          total: files.length,
+          name: files[i].name,
+          phase: "uploading",
+        });
         const buf = new Uint8Array(await files[i].file.arrayBuffer());
         let binary = "";
         for (let j = 0; j < buf.length; j++) binary += String.fromCharCode(buf[j]);
         const contentBase64 = btoa(binary);
-        await clientApi.uploadFile(upload.id, {
+        const { file } = await clientApi.uploadFile(upload.id, {
           index: i,
           relativePath: files[i].relativePath,
           contentBase64,
         });
+        if (file.state === "success") ok += 1;
+        else if (file.state === "skip") skipped += 1;
+        else {
+          failed += 1;
+          failures.push(`${files[i].name}: ${file.message || file.state}`);
+        }
+        setUploadProgress({
+          current: i + 1,
+          total: files.length,
+          name: files[i].name,
+          phase: "uploading",
+        });
       }
+      setUploadProgress({
+        current: files.length,
+        total: files.length,
+        name: "",
+        phase: "finishing",
+      });
       await clientApi.finishUpload(upload.id);
-      setUploadStatus("Upload complete");
-      await load();
+      setUploadProgress({
+        current: files.length,
+        total: files.length,
+        name: "",
+        phase: "done",
+      });
+      const parts = [
+        ok ? `${ok} uploaded` : null,
+        skipped ? `${skipped} skipped` : null,
+        failed ? `${failed} failed` : null,
+      ].filter(Boolean);
+      setUploadStatus(
+        `${secure ? "Vault upload" : "Upload"}: ${parts.join(", ") || "nothing added"}`,
+      );
+      if (failures.length) {
+        setErr(failures.slice(0, 3).join(" · "));
+      }
+      if (secure) {
+        await refreshVaultStatus();
+        if (!isSecure) {
+          navigate("/browse/secure");
+        } else {
+          await load({ reset: true });
+        }
+      } else {
+        if (targetLocationId && targetLocationId !== locationId && !albumId) {
+          navigate(`/browse/locations/${targetLocationId}`);
+        } else {
+          await load({ reset: true });
+        }
+      }
       await loadAlbums();
+      window.setTimeout(() => setUploadProgress(null), 1500);
     } catch (e) {
       setErr(e instanceof Error ? e.message : "Upload failed");
+      setUploadProgress(null);
       setUploadStatus(null);
+    }
+  }
+
+  async function onUploadFiles(selected: File[]) {
+    if (!selected.length) return;
+    const wantSecure = secureUpload || isSecure;
+    if (wantSecure) {
+      // Always re-check with the server — catalogue restarts clear in-memory unlock.
+      const status = await refreshVaultStatus();
+      if (!status?.configured) {
+        pendingSecureFiles.current = selected;
+        setVaultModal("setup");
+        return;
+      }
+      if (!status.unlocked) {
+        pendingSecureFiles.current = selected;
+        setVaultModal("unlock");
+        return;
+      }
+      await runUpload(selected, true);
+      return;
+    }
+    const loc =
+      locationId ||
+      locations.find((l) => l.kind === "folder" && !l.offline)?.id ||
+      locations[0]?.id;
+    if (!loc) {
+      setErr("Add a folder location before uploading");
+      return;
+    }
+    await runUpload(selected, false);
+  }
+
+  async function submitVaultModal() {
+    if (!vaultPassphrase) return;
+    if (vaultModal === "setup" && vaultPassphrase !== vaultConfirm) {
+      setErr("Passphrases do not match");
+      return;
+    }
+    if (vaultPassphrase.length < 4) {
+      setErr("Passphrase must be at least 4 characters");
+      return;
+    }
+    setVaultBusy(true);
+    setErr(null);
+    try {
+      if (vaultModal === "setup") {
+        await clientApi.secureVaultSetup(vaultPassphrase);
+      } else {
+        await clientApi.secureVaultUnlock(vaultPassphrase);
+      }
+      await refreshVaultStatus();
+      setVaultModal(null);
+      setVaultPassphrase("");
+      setVaultConfirm("");
+      const pending = pendingSecureFiles.current;
+      pendingSecureFiles.current = null;
+      if (pending?.length) await runUpload(pending, true);
+      else if (isSecure) await load({ reset: true });
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : "Vault action failed");
+    } finally {
+      setVaultBusy(false);
     }
   }
 
   const scopeTitle = isDeleted
     ? messages.recentlyDeleted
-    : isArchived
+    : isSecure
+      ? messages.secureUploads
+      : isArchived
       ? messages.archived
       : albumId
         ? albums.find((a) => a.id === albumId)?.name || messages.albums
@@ -464,6 +666,9 @@ export function BrowsePage() {
   const itemCountLabel =
     items.length > 0 && items.length < total ? `${items.length} of ${total}` : `${total}`;
   const selectedPhotos = items.filter((item) => selected.has(item.id) && item.kind === "photo");
+  const selectedAnalyzable = items.filter(
+    (item) => selected.has(item.id) && (item.kind === "photo" || item.kind === "video"),
+  );
   const selectionScope = useMemo(() => [...selected], [selected]);
 
   return (
@@ -480,11 +685,18 @@ export function BrowsePage() {
         <div className="browse-library-section">
           <h2>Library</h2>
           <div className="chip-nav">
-            <Link className={`chip${!locationId && !albumId && !isArchived && !isDeleted ? " active" : ""}`} to="/browse" onClick={() => setLibraryOpen(false)}>
+            <Link
+              className={`chip${!locationId && !albumId && !isArchived && !isDeleted && !isSecure ? " active" : ""}`}
+              to="/browse"
+              onClick={() => setLibraryOpen(false)}
+            >
               All
             </Link>
             <Link className={`chip${isArchived ? " active" : ""}`} to="/browse/archived" onClick={() => setLibraryOpen(false)}>
               {messages.archived}
+            </Link>
+            <Link className={`chip${isSecure ? " active" : ""}`} to="/browse/secure" onClick={() => setLibraryOpen(false)}>
+              {messages.secureUploads}
             </Link>
             <Link className={`chip${isDeleted ? " active" : ""}`} to="/browse/recently-deleted" onClick={() => setLibraryOpen(false)}>
               {messages.recentlyDeleted}
@@ -604,6 +816,34 @@ export function BrowsePage() {
                   </Link>
                 )
               ) : null}
+              <label className="btn" style={{ display: "inline-flex", alignItems: "center", gap: "0.35rem" }}>
+                <input
+                  type="checkbox"
+                  checked={secureUpload || isSecure}
+                  disabled={isSecure}
+                  onChange={(e) => setSecureUpload(e.target.checked)}
+                />
+                {messages.secureUpload}
+              </label>
+              {isSecure && vaultStatus?.unlocked ? (
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() =>
+                    void clientApi.secureVaultLock().then(() => refreshVaultStatus()).then(() => {
+                      setItems([]);
+                      setTotal(0);
+                    })
+                  }
+                >
+                  {messages.lockVault}
+                </button>
+              ) : null}
+              {isSecure && vaultStatus && !vaultStatus.unlocked ? (
+                <button type="button" className="btn" onClick={() => setVaultModal(vaultStatus.configured ? "unlock" : "setup")}>
+                  {vaultStatus.configured ? messages.unlockVault : messages.setupVault}
+                </button>
+              ) : null}
               <button type="button" className="btn" onClick={() => fileInputRef.current?.click()}>
                 {messages.upload}
               </button>
@@ -612,10 +852,95 @@ export function BrowsePage() {
                 type="file"
                 multiple
                 hidden
-                onChange={(e) => void onUploadFiles(e.target.files)}
+                onChange={(e) => {
+                  // Snapshot before clearing — FileList is live and empties when value is reset.
+                  const selected = e.target.files ? Array.from(e.target.files) : [];
+                  e.target.value = "";
+                  void onUploadFiles(selected);
+                }}
               />
             </div>
           </div>
+
+          {isSecure && vaultStatus && !vaultStatus.unlocked ? (
+            <p className="page-sub">{messages.vaultLockedHint}</p>
+          ) : null}
+
+          {vaultModal ? (
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-label={vaultModal === "setup" ? messages.setupVault : messages.unlockVault}
+              style={{
+                position: "fixed",
+                inset: 0,
+                background: "rgba(0,0,0,0.45)",
+                display: "grid",
+                placeItems: "center",
+                zIndex: 80,
+              }}
+              onClick={() => {
+                if (!vaultBusy) {
+                  setVaultModal(null);
+                  pendingSecureFiles.current = null;
+                }
+              }}
+            >
+              <div
+                className="panel"
+                style={{ minWidth: 320, maxWidth: 420, padding: "1rem" }}
+                onClick={(e) => e.stopPropagation()}
+              >
+                <h2 style={{ marginTop: 0 }}>
+                  {vaultModal === "setup" ? messages.setupVault : messages.unlockVault}
+                </h2>
+                <p className="muted" style={{ marginTop: 0 }}>
+                  {vaultModal === "setup" ? messages.vaultSetupHint : messages.vaultLockedHint}
+                </p>
+                <label>
+                  {messages.vaultPassphrase}
+                  <input
+                    type="password"
+                    autoFocus
+                    value={vaultPassphrase}
+                    onChange={(e) => setVaultPassphrase(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") void submitVaultModal();
+                    }}
+                  />
+                </label>
+                {vaultModal === "setup" ? (
+                  <label>
+                    {messages.vaultConfirmPassphrase}
+                    <input
+                      type="password"
+                      value={vaultConfirm}
+                      onChange={(e) => setVaultConfirm(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") void submitVaultModal();
+                      }}
+                    />
+                  </label>
+                ) : null}
+                <div style={{ display: "flex", gap: "0.5rem", marginTop: "0.75rem" }}>
+                  <button type="button" className="btn primary" disabled={vaultBusy} onClick={() => void submitVaultModal()}>
+                    {vaultModal === "setup" ? messages.setupVault : messages.unlockVault}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={vaultBusy}
+                    onClick={() => {
+                      setVaultModal(null);
+                      pendingSecureFiles.current = null;
+                    }}
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            </div>
+          ) : null}
 
           {!isDeleted ? (
             <SearchHub
@@ -802,32 +1127,64 @@ export function BrowsePage() {
               <button
                 type="button"
                 className="btn primary"
-                disabled={!selectedPhotos.length}
-                title="Scan faces, tags, and captions for the selected photos"
+                disabled={!selectedAnalyzable.length}
+                title="Scan faces, tags, and captions for the selected photos and videos"
                 onClick={() => {
-                  if (!selectedPhotos.length) {
-                    setErr("Select at least one photo to analyze");
+                  if (!selectedAnalyzable.length) {
+                    setErr("Select at least one photo or video to analyze");
                     return;
                   }
-                  const skipped = selected.size - selectedPhotos.length;
+                  const skipped = selected.size - selectedAnalyzable.length;
                   void clientApi
-                    .analyzeFiles(selectedPhotos)
+                    .analyzeFiles(selectedAnalyzable)
                     .then((started) => {
                       const ids = started.map((r) => r.task.id).join(", ");
+                      const n = selectedAnalyzable.length;
                       setUploadStatus(
-                        `Analyzing ${selectedPhotos.length} photo${selectedPhotos.length === 1 ? "" : "s"}${
-                          skipped > 0 ? ` (${skipped} non-photo file${skipped === 1 ? "" : "s"} skipped)` : ""
+                        `Analyzing ${n} item${n === 1 ? "" : "s"}${
+                          skipped > 0
+                            ? ` (${skipped} other file${skipped === 1 ? "" : "s"} skipped)`
+                            : ""
                         }${ids ? `: ${ids}` : ""}`,
                       );
                     })
                     .catch((e: Error) => setErr(e.message));
                 }}
               >
-                Analyze{selectedPhotos.length > 1 ? ` ${selectedPhotos.length}` : ""}
+                Analyze{selectedAnalyzable.length > 1 ? ` ${selectedAnalyzable.length}` : ""}
+              </button>
+            ) : null}
+            {session?.role !== "viewer" ? (
+              <button
+                type="button"
+                className="btn"
+                disabled={!selectedPhotos.length}
+                title="Open repair / recovery wizard for selected photos"
+                onClick={() => navigate("/tools/repair")}
+              >
+                Repair…
               </button>
             ) : null}
             <button type="button" className="btn danger" onClick={() => void trashSelected()}>
               {messages.trash}
+            </button>
+            <button
+              type="button"
+              className="btn"
+              title="Download selected media"
+              onClick={() => {
+                const chosen = items.filter((i) => selected.has(i.id));
+                chosen.forEach((item, i) => {
+                  window.setTimeout(() => {
+                    clientApi.downloadMedia(item.id, item.name, "original");
+                  }, i * 150);
+                });
+                setUploadStatus(
+                  `Downloading ${chosen.length} item${chosen.length === 1 ? "" : "s"}…`,
+                );
+              }}
+            >
+              Download
             </button>
             <button
               type="button"
@@ -1070,6 +1427,41 @@ export function BrowsePage() {
           </div>
         ) : null}
 
+        {uploadProgress ? (
+          <div className="upload-progress" role="status" aria-live="polite">
+            <div className="upload-progress-meta">
+              <span>
+                {uploadProgress.phase === "starting"
+                  ? "Starting upload…"
+                  : uploadProgress.phase === "finishing"
+                    ? "Finishing upload…"
+                    : uploadProgress.phase === "done"
+                      ? "Upload complete"
+                      : `Uploading ${Math.min(uploadProgress.current + 1, uploadProgress.total)}/${uploadProgress.total}`}
+                {uploadProgress.phase === "uploading" && uploadProgress.name
+                  ? `: ${uploadProgress.name}`
+                  : null}
+              </span>
+              <span className="muted">
+                {uploadProgress.total
+                  ? `${Math.round((uploadProgress.current / uploadProgress.total) * 100)}%`
+                  : "0%"}
+              </span>
+            </div>
+            <div className="upload-progress-track" aria-hidden="true">
+              <div
+                className="upload-progress-fill"
+                style={{
+                  width: `${
+                    uploadProgress.total
+                      ? Math.min(100, Math.round((uploadProgress.current / uploadProgress.total) * 100))
+                      : 0
+                  }%`,
+                }}
+              />
+            </div>
+          </div>
+        ) : null}
         {uploadStatus ? <p style={{ color: "var(--ok)" }}>{uploadStatus}</p> : null}
         {err ? <p style={{ color: "var(--danger)" }}>{err}</p> : null}
 
@@ -1079,7 +1471,34 @@ export function BrowsePage() {
             <p>Loading your library…</p>
           </div>
         ) : null}
-        {!loading && !locations.length && !items.length ? (
+        {!loading && isSecure && !items.length ? (
+          <div className="empty-state">
+            <h2>
+              {vaultStatus && !vaultStatus.unlocked
+                ? messages.unlockVault
+                : vaultStatus && !vaultStatus.configured
+                  ? messages.setupVault
+                  : "No Vault items yet"}
+            </h2>
+            <p>
+              {vaultStatus && !vaultStatus.unlocked
+                ? messages.vaultLockedHint
+                : vaultStatus && !vaultStatus.configured
+                  ? messages.vaultSetupHint
+                  : "Use Upload on this page to add encrypted files for this profile."}
+            </p>
+            {vaultStatus && (!vaultStatus.unlocked || !vaultStatus.configured) ? (
+              <button
+                type="button"
+                className="btn primary"
+                onClick={() => setVaultModal(vaultStatus.configured ? "unlock" : "setup")}
+              >
+                {vaultStatus.configured ? messages.unlockVault : messages.setupVault}
+              </button>
+            ) : null}
+          </div>
+        ) : null}
+        {!loading && !isSecure && !locations.length && !items.length ? (
           <div className="empty-state">
             <h2>{messages.emptyLibrary}</h2>
             <p>Add a folder or phone backup from the library column to get started.</p>
@@ -1097,9 +1516,27 @@ export function BrowsePage() {
             <p>This album has no items yet.</p>
           </div>
         ) : null}
+        {!loading &&
+        locationId &&
+        activeLocation &&
+        !items.length &&
+        filter.backupSource === "messages" ? (
+          <div className="empty-state">
+            <h2>No message media in the library</h2>
+            <p>
+              Attachment files tagged as Messages will appear here. Open{" "}
+              <Link to={`/browse/locations/${locationId}/phone?category=messages`}>
+                Phone → Messages
+              </Link>{" "}
+              for conversations, or{" "}
+              <Link to={`/browse/locations/${locationId}/phone?category=apps`}>Apps</Link> for
+              WhatsApp / Telegram / Skype.
+            </p>
+          </div>
+        ) : null}
 
         {isDeleted ? (
-          <DeletedList onChange={load} />
+          <DeletedList viewMode={viewMode} onChange={load} />
         ) : (
           <>
             <BrowseGrid
@@ -1498,7 +1935,13 @@ function BrowseGrid({
   );
 }
 
-function DeletedList({ onChange }: { onChange: () => void }) {
+function DeletedList({
+  viewMode,
+  onChange,
+}: {
+  viewMode: "xlarge" | "large" | "medium" | "small" | "tiles" | "list" | "details";
+  onChange: () => void;
+}) {
   const { messages } = useApp();
   const [items, setItems] = useState<Awaited<ReturnType<typeof clientApi.recentlyDeleted>>["items"]>(
     [],
@@ -1506,40 +1949,87 @@ function DeletedList({ onChange }: { onChange: () => void }) {
   useEffect(() => {
     void clientApi.recentlyDeleted().then((r) => setItems(r.items));
   }, []);
+
+  async function refresh() {
+    const r = await clientApi.recentlyDeleted();
+    setItems(r.items);
+  }
+
+  function restore(id: string) {
+    void clientApi
+      .restoreDeleted(id)
+      .then(() => {
+        onChange();
+        return refresh();
+      })
+      .catch((e: Error) => alert(e.message));
+  }
+
+  function permanentlyDelete(id: string) {
+    if (!confirm(messages.confirmPermanentDelete)) return;
+    void clientApi.permanentDelete(id).then(() => refresh());
+  }
+
+  const listMode = viewMode === "list" || viewMode === "details";
+  const showNameOnCell = viewMode === "tiles" || viewMode === "xlarge" || viewMode === "large";
+
   return (
-    <div className="panel">
+    <div className="panel deleted-list">
       {!items.length ? <p className="empty">Nothing in Recently deleted.</p> : null}
-      {items.map((it) => (
-        <div key={it.id} className="toolbar">
-          <span>
-            {it.name} · trashed {new Date(it.trashedAt).toLocaleString()}
-          </span>
-          <button
-            type="button"
-            className="btn"
-            onClick={() =>
-              void clientApi.restoreDeleted(it.id).then(() => {
-                onChange();
-                return clientApi.recentlyDeleted().then((r) => setItems(r.items));
-              }).catch((e: Error) => alert(e.message))
-            }
-          >
-            {messages.restore}
-          </button>
-          <button
-            type="button"
-            className="btn danger"
-            onClick={() => {
-              if (!confirm(messages.confirmPermanentDelete)) return;
-              void clientApi.permanentDelete(it.id).then(() =>
-                clientApi.recentlyDeleted().then((r) => setItems(r.items)),
-              );
-            }}
-          >
-            {messages.permanentDelete}
-          </button>
-        </div>
-      ))}
+      <div className={`grid view-${viewMode}`}>
+        {items.map((it) => {
+          const showThumb = it.hasThumb || (it.kind === "photo" && !it.raw) || it.kind == null;
+          const thumb = showThumb ? (
+            <img
+              src={clientApi.mediaUrl(it.fileId, "thumb")}
+              alt=""
+              loading="lazy"
+              onError={(e) => {
+                (e.currentTarget as HTMLImageElement).style.display = "none";
+              }}
+            />
+          ) : (
+            <span className="kind-badge">{it.kind ?? "file"}</span>
+          );
+          const actions = (
+            <span className="deleted-actions">
+              <button type="button" className="btn" onClick={() => restore(it.id)}>
+                {messages.restore}
+              </button>
+              <button type="button" className="btn danger" onClick={() => permanentlyDelete(it.id)}>
+                {messages.permanentDelete}
+              </button>
+            </span>
+          );
+
+          if (listMode) {
+            return (
+              <div key={it.id} className="row-cell deleted-row-cell">
+                <span className="row-thumb">{thumb}</span>
+                <span className="deleted-meta">
+                  {it.name}
+                  <span className="muted">
+                    {" "}
+                    · trashed {new Date(it.trashedAt).toLocaleString()}
+                    {viewMode === "details" && it.kind ? ` · ${it.kind}` : ""}
+                  </span>
+                </span>
+                {actions}
+              </div>
+            );
+          }
+
+          return (
+            <div key={it.id} className="deleted-tile">
+              <div className="cell deleted-thumb">
+                {thumb}
+                {showNameOnCell ? <span className="label">{it.name}</span> : null}
+              </div>
+              {actions}
+            </div>
+          );
+        })}
+      </div>
     </div>
   );
 }

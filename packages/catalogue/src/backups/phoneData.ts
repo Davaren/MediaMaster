@@ -17,6 +17,17 @@ import {
   plainOrMarkdownToHtml,
 } from "./appleNotes.js";
 import type { PhoneBrowserCategory } from "./ios.js";
+import {
+  detectRegisteredApps,
+  isAppNamespacedChatId,
+  listRegisteredAppChats,
+  listRegisteredAppFiles,
+  listRegisteredAppMedia,
+  listRegisteredAppMessages,
+  resolveRegisteredAppOrigin,
+  type AppMessengerId,
+} from "./appMessaging.js";
+import { takeoutVcardContacts } from "./takeout.js";
 
 export type PhoneListItem = {
   id: string;
@@ -366,7 +377,7 @@ export function listPhoneCategory(
   }
   switch (category) {
     case "messages":
-      return listChats(opts);
+      return listMessagesCategory(opts);
     case "contacts":
       return listContacts(opts);
     case "calendar":
@@ -411,6 +422,17 @@ export function resolveMessageOrigin(
     return storedOriginFallback(file);
   }
 
+  const appOrigin = resolveRegisteredAppOrigin(file, {
+    backupRoot: opts.backupRoot,
+    mediaRoot: opts.mediaRoot,
+    decrypt: opts.decrypt,
+    catalogDb: opts.catalogDb,
+  });
+  if (appOrigin) {
+    if (opts.persist !== false) persistMessageOrigin(opts.catalogDb, fileId, appOrigin);
+    return appOrigin;
+  }
+
   const resolved = resolveMessagingDb(opts);
   if (!resolved) return storedOriginFallback(file);
   const db = openReadonly(resolved.path);
@@ -418,7 +440,7 @@ export function resolveMessageOrigin(
   try {
     let origin: MessageOrigin | null = null;
     if (resolved.kind === "bugle" || (tableExists(db, "conversations") && tableExists(db, "messages"))) {
-      origin = null;
+      origin = resolveBugleMessageOrigin(db, file);
     } else if (isIosMessagingSchema(db)) {
       origin = iosUsesMadridSchema(db)
         ? resolveMadridMessageOrigin(db, file)
@@ -453,6 +475,9 @@ export function listChatMessages(
     limit?: number;
     catalogDb?: CatalogDb;
     decrypt?: IosDecryptContext | null;
+    dataDir?: string;
+    catalogId?: string;
+    appKey?: string | null;
   },
 ): PhoneChatMessagesResult {
   const empty: PhoneChatMessagesResult = {
@@ -480,6 +505,23 @@ export function listChatMessages(
         aroundId: origin.messageId,
       };
     }
+  }
+
+  // Namespaced app chats (wa:, tg:, skype:, …)
+  if (isAppNamespacedChatId(effectiveChatId)) {
+    return listRegisteredAppMessages(effectiveChatId, {
+      backupRoot: opts.backupRoot,
+      mediaRoot: opts.mediaRoot,
+      decrypt: opts.decrypt,
+      catalogDb: opts.catalogDb,
+      dataDir: opts.dataDir,
+      catalogId: opts.catalogId,
+      appKey: opts.appKey,
+      beforeId: effectiveOpts.beforeId,
+      afterId: effectiveOpts.afterId,
+      aroundId: effectiveOpts.aroundId,
+      limit: effectiveOpts.limit,
+    });
   }
 
   const resolved = resolveMessagingDb(effectiveOpts);
@@ -709,6 +751,75 @@ function resolveAndroidMessageOrigin(
   return null;
 }
 
+function resolveBugleMessageOrigin(
+  db: Database.Database,
+  file: CatalogMessageFile,
+): MessageOrigin | null {
+  // Google Messages: parts table links to messages → conversations
+  if (tableExists(db, "parts") && tableExists(db, "messages")) {
+    try {
+      const hasUri = columnExists(db, "parts", "content_uri") || columnExists(db, "parts", "uri");
+      const uriCol = columnExists(db, "parts", "content_uri")
+        ? "content_uri"
+        : columnExists(db, "parts", "uri")
+          ? "uri"
+          : null;
+      const textCol = columnExists(db, "parts", "text") ? "text" : null;
+      if (!uriCol && !columnExists(db, "parts", "content_type")) {
+        /* still try */
+      }
+      const rows = db
+        .prepare(
+          `SELECT p.message_id AS message_id,
+                  p.${uriCol || "message_id"} AS uri,
+                  m.conversation_id AS conversation_id
+           FROM parts p
+           JOIN messages m ON m._id = p.message_id
+           WHERE m.conversation_id IS NOT NULL`,
+        )
+        .all() as Array<{
+        message_id: number;
+        uri: string | number | null;
+        conversation_id: number;
+      }>;
+      let best: { score: number; chatId: string; messageId: string } | null = null;
+      for (const row of rows) {
+        const score = pathMatchScore(String(row.uri || ""), file);
+        if (score <= 0) continue;
+        if (!best || score > best.score) {
+          best = {
+            score,
+            chatId: String(row.conversation_id),
+            messageId: String(row.message_id),
+          };
+        }
+      }
+      if (best) return { chatId: best.chatId, messageId: best.messageId };
+      void hasUri;
+      void textCol;
+    } catch {
+      /* fall through */
+    }
+  }
+  // Fallback: stored message_id on file → look up conversation
+  if (file.message_id && tableExists(db, "messages")) {
+    const mid = Number(String(file.message_id).replace(/^bugle:/i, ""));
+    if (Number.isFinite(mid)) {
+      try {
+        const row = db
+          .prepare(`SELECT conversation_id AS cid FROM messages WHERE _id = ? LIMIT 1`)
+          .get(mid) as { cid: number | null } | undefined;
+        if (row?.cid != null) {
+          return { chatId: String(row.cid), messageId: String(mid) };
+        }
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+  return null;
+}
+
 function androidTimelineId(source: "sms" | "mms", id: number): string {
   return `${source}:${id}`;
 }
@@ -739,10 +850,25 @@ export function listChatMedia(
     mediaRoot: string;
     catalogDb?: CatalogDb;
     decrypt?: IosDecryptContext | null;
+    dataDir?: string;
+    catalogId?: string;
+    appKey?: string | null;
   },
 ): PhoneChatMediaResult {
   const empty: PhoneChatMediaResult = { items: [] };
   if (encryptedIosNeedsUnlock(opts.backupRoot, opts.decrypt?.password)) return empty;
+
+  if (isAppNamespacedChatId(chatId)) {
+    return listRegisteredAppMedia(chatId, {
+      backupRoot: opts.backupRoot,
+      mediaRoot: opts.mediaRoot,
+      decrypt: opts.decrypt,
+      catalogDb: opts.catalogDb,
+      dataDir: opts.dataDir,
+      catalogId: opts.catalogId,
+      appKey: opts.appKey,
+    });
+  }
 
   const resolved = resolveMessagingDb(opts);
   if (!resolved) return empty;
@@ -2364,47 +2490,42 @@ function tableColumns(db: Database.Database, table: string): Set<string> {
 }
 
 export function listAppChats(
-  app: "whatsapp" | "telegram",
-  opts: { backupRoot: string; mediaRoot: string; decrypt?: IosDecryptContext | null },
+  app: string,
+  opts: {
+    backupRoot: string;
+    mediaRoot: string;
+    decrypt?: IosDecryptContext | null;
+    dataDir?: string;
+    catalogId?: string;
+    appKey?: string | null;
+    catalogDb?: CatalogDb;
+  },
 ): PhoneListItem[] {
-  if (app === "whatsapp") {
-    const dbPath =
-      resolveIosDb(opts.backupRoot, ["%/ChatStorage.sqlite"], opts.decrypt) ||
-      findUnder(opts.mediaRoot, ["msgstore.db", "ChatStorage.sqlite"]);
-    if (!dbPath) return [];
-    const db = openReadonly(dbPath);
-    if (!db) return [];
-    try {
-      if (tableExists(db, "ZWACHATSESSION")) {
-        const rows = db
-          .prepare(
-            `SELECT Z_PK AS id, ZPARTNERNAME AS name, ZLASTMESSAGEDATE AS date
-             FROM ZWACHATSESSION ORDER BY ZLASTMESSAGEDATE DESC LIMIT 200`,
-          )
-          .all() as Array<{ id: number; name: string | null; date: number | null }>;
-        return rows.map((r) => ({
-          id: String(r.id),
-          title: r.name || `Chat ${r.id}`,
-          dateMs: r.date != null ? iosDate(r.date) : null,
-        }));
-      }
-      if (tableExists(db, "chat")) {
-        const rows = db
-          .prepare(`SELECT _id AS id, subject AS subject FROM chat LIMIT 200`)
-          .all() as Array<{ id: number; subject: string | null }>;
-        return rows.map((r) => ({ id: String(r.id), title: r.subject || `Chat ${r.id}` }));
-      }
-    } finally {
-      db.close();
-    }
-  }
-  return [];
+  return listRegisteredAppChats(app as AppMessengerId, {
+    backupRoot: opts.backupRoot,
+    mediaRoot: opts.mediaRoot,
+    decrypt: opts.decrypt,
+    dataDir: opts.dataDir,
+    catalogId: opts.catalogId,
+    appKey: opts.appKey,
+    catalogDb: opts.catalogDb,
+  });
 }
 
 export function listAppFiles(
   appId: string,
-  opts: { backupRoot: string; mediaRoot: string; subpath?: string },
+  opts: { backupRoot: string; mediaRoot: string; subpath?: string; decrypt?: IosDecryptContext | null },
 ): PhoneListItem[] {
+  const registered = listRegisteredAppFiles(
+    appId,
+    {
+      backupRoot: opts.backupRoot,
+      mediaRoot: opts.mediaRoot,
+      decrypt: opts.decrypt,
+    },
+    opts.subpath,
+  );
+  if (registered.length) return registered;
   const base = path.join(opts.mediaRoot, "apps", appId);
   const dir = opts.subpath ? path.join(base, opts.subpath) : base;
   if (!fs.existsSync(dir)) return [];
@@ -2428,6 +2549,64 @@ export function resolveAppFilePath(
   const root = path.resolve(path.join(opts.mediaRoot, "apps", appId));
   if (!abs.startsWith(root)) return null;
   return fs.existsSync(abs) && fs.statSync(abs).isFile() ? abs : null;
+}
+
+/**
+ * Messages category: native SMS/iMessage/Bugle chats, plus entries for
+ * catalogue message attachments and detected messenger apps (forensic UX).
+ * The chip count is attachment files; without these entries the list looked empty.
+ */
+function listMessagesCategory(opts: PhoneDataOpts): PhoneListItem[] {
+  const items: PhoneListItem[] = [];
+  let mediaCount = 0;
+  if (opts.catalogDb) {
+    try {
+      mediaCount = (
+        opts.catalogDb
+          .prepare(
+            `SELECT COUNT(*) AS c FROM file WHERE missing = 0 AND backup_source = 'messages'`,
+          )
+          .get() as { c: number }
+      ).c;
+    } catch {
+      mediaCount = 0;
+    }
+  }
+  if (mediaCount > 0) {
+    items.push({
+      id: "__attachments__",
+      title: "Message attachments",
+      subtitle: `${mediaCount} file${mediaCount === 1 ? "" : "s"} in library`,
+      extra: { mediaCount },
+    });
+  }
+
+  const apps = detectRegisteredApps({
+    backupRoot: opts.backupRoot,
+    mediaRoot: opts.mediaRoot,
+    decrypt: opts.decrypt,
+    catalogDb: opts.catalogDb,
+  }).filter(
+    (a) =>
+      a.subtitle === "chats" ||
+      a.subtitle === "locked" ||
+      a.id === "whatsapp" ||
+      a.id === "telegram" ||
+      a.id === "skype" ||
+      a.id === "signal" ||
+      a.id === "hangouts",
+  );
+  for (const app of apps) {
+    items.push({
+      id: `__app__:${app.id}`,
+      title: app.title,
+      subtitle: app.subtitle === "locked" ? "locked — open to unlock" : "Open chats",
+      extra: app.extra,
+    });
+  }
+
+  items.push(...listChats(opts));
+  return filterSearch(items, opts.search);
 }
 
 function listChats(opts: PhoneDataOpts): PhoneListItem[] {
@@ -2600,9 +2779,9 @@ function resolveContactsDb(opts: PhoneDataOpts): string | null {
 
 function listContacts(opts: PhoneDataOpts): PhoneListItem[] {
   const dbPath = resolveContactsDb(opts);
-  if (!dbPath) return [];
+  if (!dbPath) return takeoutVcardContacts(opts.backupRoot, opts.search);
   const db = openReadonly(dbPath);
-  if (!db) return [];
+  if (!db) return takeoutVcardContacts(opts.backupRoot, opts.search);
   try {
     if (tableExists(db, "ABPerson")) {
       const rows = db
@@ -2644,11 +2823,11 @@ function listContacts(opts: PhoneDataOpts): PhoneListItem[] {
       );
     }
   } catch {
-    return [];
+    /* fall through to takeout */
   } finally {
     db.close();
   }
-  return [];
+  return takeoutVcardContacts(opts.backupRoot, opts.search);
 }
 
 /**
@@ -4054,26 +4233,12 @@ function chromeTimeToMs(value: number): number {
 }
 
 function listApps(opts: PhoneDataOpts): PhoneListItem[] {
-  const appsDir = path.join(opts.mediaRoot, "apps");
-  const items: PhoneListItem[] = [];
-  if (fs.existsSync(appsDir)) {
-    try {
-      for (const name of fs.readdirSync(appsDir).slice(0, 500)) {
-        items.push({ id: name, title: name, subtitle: "Android app data" });
-      }
-    } catch {
-      /* ignore */
-    }
-  }
-  if (
-    resolveIosDb(opts.backupRoot, ["%/ChatStorage.sqlite"], opts.decrypt) ||
-    findUnder(opts.mediaRoot, ["msgstore.db"])
-  ) {
-    items.push({ id: "whatsapp", title: "WhatsApp", subtitle: "chats" });
-  }
-  if (resolveIosDb(opts.backupRoot, ["%/telegram-data%"], opts.decrypt)) {
-    items.push({ id: "telegram", title: "Telegram", subtitle: "chats" });
-  }
+  const items = detectRegisteredApps({
+    backupRoot: opts.backupRoot,
+    mediaRoot: opts.mediaRoot,
+    decrypt: opts.decrypt,
+    catalogDb: opts.catalogDb,
+  });
   return filterSearch(items, opts.search);
 }
 
@@ -4254,6 +4419,243 @@ function iosDate(value: number): number {
   // Pre-iOS 6 SMS used Unix seconds (~1.3e9); Madrid/iMessage used Cocoa seconds (~3e8).
   if (value > 1e9) return Math.trunc(value * 1000);
   return Math.trunc((value + 978307200) * 1000);
+}
+
+export type PhoneMailDetail = {
+  id: string;
+  subject: string;
+  from?: string | null;
+  dateMs?: number | null;
+  bodyText: string;
+  bodyHtml: string;
+};
+
+export type PhoneCallDetail = {
+  id: string;
+  title: string;
+  number?: string | null;
+  dateMs?: number | null;
+  durationSec?: number | null;
+  direction?: string | null;
+  fields: PhoneContactField[];
+};
+
+export function getPhoneMail(
+  mailId: string,
+  opts: PhoneDataOpts,
+): PhoneMailDetail | null {
+  // Takeout / mbox / eml by filename id
+  for (const root of [
+    path.join(opts.backupRoot, "Mail"),
+    path.join(opts.backupRoot, "Takeout", "Mail"),
+    path.join(opts.mediaRoot, "Mail"),
+  ]) {
+    const file = path.join(root, mailId);
+    if (fs.existsSync(file) && fs.statSync(file).isFile()) {
+      const raw = fs.readFileSync(file, "utf8");
+      const subject = /^Subject:\s*(.+)$/im.exec(raw)?.[1]?.trim() || mailId;
+      const from = /^From:\s*(.+)$/im.exec(raw)?.[1]?.trim() || null;
+      const bodyStart = raw.search(/\r?\n\r?\n/);
+      const body = bodyStart >= 0 ? raw.slice(bodyStart).trim() : raw;
+      return {
+        id: mailId,
+        subject,
+        from,
+        bodyText: body.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim(),
+        bodyHtml: plainOrMarkdownToHtml(body),
+      };
+    }
+  }
+
+  const dbPath = resolveIosDb(opts.backupRoot, ["%/EnvelopeIndex%"], opts.decrypt);
+  if (!dbPath) return null;
+  const db = openReadonly(dbPath);
+  if (!db) return null;
+  try {
+    if (!tableExists(db, "messages")) return null;
+    const row = db
+      .prepare(
+        `SELECT rowid AS id, subject AS subject, sender AS sender, date_sent AS date,
+                summary AS summary
+         FROM messages WHERE rowid = ? LIMIT 1`,
+      )
+      .get(Number(mailId) || mailId) as
+      | {
+          id: number;
+          subject: string | null;
+          sender: string | null;
+          date: number | null;
+          summary: string | null;
+        }
+      | undefined;
+    if (!row) return null;
+    const text = row.summary || "";
+    return {
+      id: String(row.id),
+      subject: row.subject || "(no subject)",
+      from: row.sender,
+      dateMs: row.date != null ? iosDate(row.date) : null,
+      bodyText: text,
+      bodyHtml: plainOrMarkdownToHtml(text),
+    };
+  } catch {
+    return null;
+  } finally {
+    db.close();
+  }
+}
+
+export function getPhoneCall(
+  callId: string,
+  opts: PhoneDataOpts,
+): PhoneCallDetail | null {
+  const dbPath =
+    resolveIosDb(opts.backupRoot, ["%/CallHistory.storedata"], opts.decrypt) ||
+    findUnder(opts.mediaRoot, ["calllog.db", "calls.db"]);
+  if (!dbPath) return null;
+  const db = openReadonly(dbPath);
+  if (!db) return null;
+  try {
+    if (tableExists(db, "ZCALLRECORD")) {
+      const row = db
+        .prepare(
+          `SELECT Z_PK AS id, ZADDRESS AS address, ZDATE AS date, ZDURATION AS duration,
+                  ZORIGINATED AS originated, ZANSWERED AS answered
+           FROM ZCALLRECORD WHERE Z_PK = ? LIMIT 1`,
+        )
+        .get(Number(callId)) as
+        | {
+            id: number;
+            address: string | null;
+            date: number | null;
+            duration: number | null;
+            originated: number | null;
+            answered: number | null;
+          }
+        | undefined;
+      if (!row) return null;
+      const direction = row.originated ? "outgoing" : "incoming";
+      return {
+        id: String(row.id),
+        title: row.address || `Call ${row.id}`,
+        number: row.address,
+        dateMs: row.date != null ? iosDate(row.date) : null,
+        durationSec: row.duration != null ? Math.round(row.duration) : null,
+        direction,
+        fields: [
+          { label: "Number", value: row.address || "" },
+          { label: "Direction", value: direction },
+          {
+            label: "Answered",
+            value: row.answered ? "yes" : "no",
+          },
+          {
+            label: "Duration",
+            value: row.duration != null ? `${Math.round(row.duration)}s` : "",
+          },
+        ].filter((f) => f.value),
+      };
+    }
+    if (tableExists(db, "calls")) {
+      const row = db
+        .prepare(
+          `SELECT _id AS id, number AS number, date AS date, duration AS duration,
+                  type AS type, name AS name
+           FROM calls WHERE _id = ? LIMIT 1`,
+        )
+        .get(Number(callId)) as
+        | {
+            id: number;
+            number: string | null;
+            date: number | null;
+            duration: number | null;
+            type: number | null;
+            name: string | null;
+          }
+        | undefined;
+      if (!row) return null;
+      const direction =
+        row.type === 2 ? "outgoing" : row.type === 3 ? "missed" : "incoming";
+      return {
+        id: String(row.id),
+        title: row.name || row.number || `Call ${row.id}`,
+        number: row.number,
+        dateMs: row.date != null ? (row.date > 1e12 ? row.date : row.date * 1000) : null,
+        durationSec: row.duration,
+        direction,
+        fields: [
+          { label: "Number", value: row.number || "" },
+          { label: "Name", value: row.name || "" },
+          { label: "Direction", value: direction },
+          {
+            label: "Duration",
+            value: row.duration != null ? `${row.duration}s` : "",
+          },
+        ].filter((f) => f.value),
+      };
+    }
+  } catch {
+    return null;
+  } finally {
+    db.close();
+  }
+  return null;
+}
+
+/** Resolve on-disk voicemail audio for streaming. */
+export function resolveVoicemailAudioPath(
+  voicemailId: string,
+  opts: PhoneDataOpts,
+): string | null {
+  const candidates = [
+    path.join(opts.mediaRoot, "Library", "Voicemail", `${voicemailId}.amr`),
+    path.join(opts.mediaRoot, "Library", "Voicemail", `${voicemailId}.wav`),
+    path.join(opts.mediaRoot, "Voicemail", `${voicemailId}.amr`),
+    path.join(opts.backupRoot, "Library", "Voicemail", `${voicemailId}.amr`),
+  ];
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c;
+  }
+  for (const root of [opts.mediaRoot, opts.backupRoot]) {
+    const hit = findUnderMatching(
+      root,
+      new RegExp(`(^|/)${voicemailId}\\.(amr|wav|m4a|caf)$`, "i"),
+      10,
+    );
+    if (hit) return hit;
+  }
+  // DB may store path
+  const dbPath =
+    resolveIosDb(opts.backupRoot, ["%/voicemail.db", "%/Voicemail%"], opts.decrypt) ||
+    findUnder(opts.mediaRoot, ["voicemail.db"]);
+  if (!dbPath) return null;
+  const db = openReadonly(dbPath);
+  if (!db) return null;
+  try {
+    const tables = db.prepare(`SELECT name FROM sqlite_master WHERE type='table'`).all() as Array<{
+      name: string;
+    }>;
+    const table = tables.find((t) => /voicemail/i.test(t.name))?.name;
+    if (!table) return null;
+    const row = db.prepare(`SELECT * FROM ${table} LIMIT 500`).all() as Array<
+      Record<string, unknown>
+    >;
+    const match = row.find((r) => String(r.ROWID ?? r._id ?? "") === voicemailId);
+    if (!match) return null;
+    for (const key of ["callback_num", "path", "filename", "file", "url"]) {
+      const v = match[key];
+      if (typeof v === "string" && fs.existsSync(v)) return v;
+      if (typeof v === "string") {
+        const joined = path.join(path.dirname(dbPath), v);
+        if (fs.existsSync(joined)) return joined;
+      }
+    }
+  } catch {
+    return null;
+  } finally {
+    db.close();
+  }
+  return null;
 }
 
 /** Exported for tests. */

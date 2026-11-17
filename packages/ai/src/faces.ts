@@ -408,6 +408,8 @@ async function tryOnnxDetectWithSession(
 export type CloudFaceOpts = {
   provider?: "ollama" | "aws-rekognition" | "azure-face";
   endpoint?: { url: string; apiKey?: string; model?: string };
+  aws?: { region: string; accessKeyId: string; secretAccessKey: string };
+  azure?: { endpoint: string; key: string };
 };
 
 export type DetectFacesOpts = {
@@ -486,12 +488,20 @@ export async function detectFacesForPhoto(
 
   if (tier === "cloud") {
     const provider = cloud?.provider ?? "ollama";
+    let boxes: FaceBox[] = [];
     if (provider === "ollama" && cloud?.endpoint?.url) {
       const { detectFacesWithOllama } = await import("./cloudOllamaFaces.js");
-      const boxes = suppressOverlappingFaceBoxes(
-        await detectFacesWithOllama(fileId, absPath, cloud.endpoint),
-        { maxFaces: MAX_FACES },
-      );
+      boxes = await detectFacesWithOllama(fileId, absPath, cloud.endpoint);
+    } else if (provider === "aws-rekognition" && cloud?.aws) {
+      const { detectAwsFaces } = await import("./cloudAwsFaces.js");
+      boxes = await detectAwsFaces(fileId, absPath, cloud.aws);
+    } else if (provider === "azure-face" && cloud?.azure) {
+      const { detectAzureFaces } = await import("./cloudAzureFaces.js");
+      boxes = await detectAzureFaces(fileId, absPath, cloud.azure);
+    }
+
+    if (boxes.length) {
+      boxes = suppressOverlappingFaceBoxes(boxes, { maxFaces: MAX_FACES });
       if (boxes.length && absPath) {
         return suppressOverlappingFaceBoxes(
           await embedBoxesWithEssential(absPath, modelsDir, boxes, session),
@@ -499,9 +509,8 @@ export async function detectFacesForPhoto(
         );
       }
       if (boxes.length) return boxes;
-      return stubDetectFaces(fileId, "cloud");
     }
-    // AWS / Azure not configured in this build — honest stub, no fake cloud boxes with embeddings
+    // No cloud provider configured (or all detections failed) → honest stub
     return stubDetectFaces(fileId, "cloud");
   }
 
@@ -537,4 +546,52 @@ export async function detectFacesForPhoto(
   if (tier === "essential" && modelsPresent(models)) return [];
 
   return stubDetectFaces(fileId, tier);
+}
+
+const VIDEO_FACE_DEDUP_COSINE = 0.85;
+
+export function cosineSimilarity(a: Float32Array, b: Float32Array): number {
+  const n = Math.min(a.length, b.length);
+  if (!n) return 0;
+  let dot = 0;
+  let na = 0;
+  let nb = 0;
+  for (let i = 0; i < n; i++) {
+    const x = a[i]!;
+    const y = b[i]!;
+    dot += x * y;
+    na += x * x;
+    nb += y * y;
+  }
+  const denom = Math.sqrt(na) * Math.sqrt(nb);
+  return denom > 0 ? dot / denom : 0;
+}
+
+/**
+ * Merge faces detected across video sample frames: drop near-duplicate embeddings.
+ */
+export function mergeFacesByEmbedding(
+  faces: FaceBox[],
+  opts: { cosineThreshold?: number; maxFaces?: number } = {},
+): FaceBox[] {
+  const threshold = opts.cosineThreshold ?? VIDEO_FACE_DEDUP_COSINE;
+  const maxFaces = opts.maxFaces ?? MAX_FACES;
+  const kept: FaceBox[] = [];
+  for (const face of faces) {
+    if (!face.embedding) {
+      if (kept.length < maxFaces) kept.push(face);
+      continue;
+    }
+    let duplicate = false;
+    for (const existing of kept) {
+      if (!existing.embedding) continue;
+      if (cosineSimilarity(face.embedding, existing.embedding) >= threshold) {
+        duplicate = true;
+        break;
+      }
+    }
+    if (!duplicate) kept.push(face);
+    if (kept.length >= maxFaces) break;
+  }
+  return kept;
 }

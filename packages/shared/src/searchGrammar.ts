@@ -139,6 +139,15 @@ export function libraryFilter(
   return mergeFilters(fromNl, hub, message, now);
 }
 
+/** True for "photos of X" / "with" / "featuring" — people-only, not broad text OR. */
+export function isExplicitPersonQuery(message: string): boolean {
+  return (
+    /\b(?:photos?|pictures?|images?|videos?|selfies?|audio|music|songs?)\s+(?:of|with|featuring)\b/i.test(
+      message,
+    ) || /\b(?:music|songs?)\s+from\b/i.test(message)
+  );
+}
+
 function mergeFilters(
   primary: QueryFilter,
   hub: QueryFilter,
@@ -153,7 +162,17 @@ function mergeFilters(
     filter.personMatch = primary.personMatch;
     if (primary.peopleAny) filter.peopleAny = primary.peopleAny;
     if (primary.peopleAll) filter.peopleAll = primary.peopleAll;
-    delete filter.text;
+    // Explicit "photos of X" stays people-only. Bare "Barbie" keeps text for
+    // person ∪ tag ∪ caption ∪ name broad search.
+    if (isExplicitPersonQuery(message)) {
+      delete filter.text;
+    } else if (!filter.text?.trim()) {
+      const fromPeople =
+        primary.peopleAny?.[0] ||
+        primary.peopleAll?.[0] ||
+        message.trim();
+      if (fromPeople) filter.text = fromPeople;
+    }
   }
 
   if (primary.excludePersonIds?.length) {

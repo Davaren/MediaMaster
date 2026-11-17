@@ -33,8 +33,17 @@ export type MaterializeOpts = {
 export async function materializeBackupForScan(opts: MaterializeOpts): Promise<MaterializeResult> {
   const { kind, backupRoot, dataDir, catalogId } = opts;
 
-  if (kind === "takeout" || kind === "icloud_stub") {
+  if (kind === "icloud_stub") {
     return { mediaRoot: backupRoot, skipLibraryMedia: true };
+  }
+
+  if (kind === "takeout") {
+    // Index Takeout Photos / Drive media when present; still walk with classifier.
+    return {
+      mediaRoot: backupRoot,
+      classify: classifyAndroidMediaPath,
+      skipLibraryMedia: false,
+    };
   }
 
   if (kind === "ios" || kind === "ios_legacy") {

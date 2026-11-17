@@ -1,8 +1,18 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import type { AssistantChatResponse, QueryFilter } from "@mediamaster/shared/browser";
 import { readAssistantCapabilities } from "@mediamaster/shared/browser";
 import { clientApi } from "../api";
+import {
+  buildMentionCandidates,
+  filterMentionCandidates,
+  findActiveMentionQuery,
+  insertMentionCandidate,
+  mentionsStillInText,
+  primaryMentionInText,
+  resolveMentionsInText,
+  type ComposerMention,
+} from "../assistantMentions";
 import { useAssistant, type AssistantTurn } from "../assistantSession";
 import { PreviewLightbox } from "./PreviewLightbox";
 import { isImagePreviewUrl, resolveGenerationReference } from "../resolveGenerationReference";
@@ -93,6 +103,10 @@ export function LibraryAssistant({
   const session = useAssistant();
   const { locations } = useApp();
   const [input, setInput] = useState("");
+  const [caret, setCaret] = useState(0);
+  const [composerMentions, setComposerMentions] = useState<ComposerMention[]>([]);
+  const [mentionOpen, setMentionOpen] = useState(false);
+  const [mentionHighlight, setMentionHighlight] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [enabled, setEnabled] = useState(true);
   const [chatReady, setChatReady] = useState(false);
@@ -103,6 +117,7 @@ export function LibraryAssistant({
   const transcriptRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const filmstripRef = useRef<HTMLDivElement>(null);
+  const mentionListId = useId();
   const startedGenerationIds = useRef(new Set<string>()).current;
   const spoken = useRef(new Set<string>());
 
@@ -178,6 +193,33 @@ export function LibraryAssistant({
     return prompts;
   }, [session.turns]);
 
+  const mentionCandidates = useMemo(
+    () =>
+      buildMentionCandidates(session.imageFrames, session.selectedMedia, (id, variant) =>
+        clientApi.mediaUrl(id, variant),
+      ),
+    [session.imageFrames, session.selectedMedia],
+  );
+
+  const activeMention = useMemo(() => findActiveMentionQuery(input, caret), [input, caret]);
+
+  const filteredMentions = useMemo(() => {
+    if (!activeMention || !mentionOpen) return [];
+    return filterMentionCandidates(mentionCandidates, activeMention.query);
+  }, [activeMention, mentionCandidates, mentionOpen]);
+
+  useEffect(() => {
+    setMentionHighlight(0);
+  }, [activeMention?.query, mentionOpen]);
+
+  useEffect(() => {
+    setMentionHighlight((i) => Math.min(i, Math.max(0, filteredMentions.length - 1)));
+  }, [filteredMentions.length]);
+
+  useEffect(() => {
+    if (!mentionCandidates.length) setMentionOpen(false);
+  }, [mentionCandidates.length]);
+
   function resizeInput() {
     const el = inputRef.current;
     if (!el) return;
@@ -185,11 +227,43 @@ export function LibraryAssistant({
     el.style.height = `${Math.min(el.scrollHeight, 120)}px`;
   }
 
+  function syncMentionMenu(nextText: string, nextCaret: number) {
+    const query = findActiveMentionQuery(nextText, nextCaret);
+    setMentionOpen(Boolean(query && mentionCandidates.length > 0));
+  }
+
   function applyPrompt(text: string) {
     setInput(text);
+    setCaret(text.length);
+    setComposerMentions((prev) => mentionsStillInText(text, prev));
+    setMentionOpen(false);
     requestAnimationFrame(() => {
       resizeInput();
       inputRef.current?.focus();
+    });
+  }
+
+  function pickMention(candidate: (typeof mentionCandidates)[number]) {
+    const el = inputRef.current;
+    const query = findActiveMentionQuery(input, caret);
+    if (!query) {
+      setMentionOpen(false);
+      return;
+    }
+    const inserted = insertMentionCandidate(input, query, candidate);
+    setInput(inserted.text);
+    setCaret(inserted.caret);
+    setComposerMentions((prev) => {
+      const rest = prev.filter((m) => m.token !== inserted.mention.token);
+      return [...rest, inserted.mention];
+    });
+    session.focusImageFrame(candidate.frameId);
+    setMentionOpen(false);
+    requestAnimationFrame(() => {
+      resizeInput();
+      if (!el) return;
+      el.focus();
+      el.setSelectionRange(inserted.caret, inserted.caret);
     });
   }
 
@@ -317,9 +391,25 @@ export function LibraryAssistant({
     const q = text.trim();
     if (!q || session.busy || !enabled) return;
     setError(null);
+    const liveMentions = resolveMentionsInText(text, composerMentions, mentionCandidates);
+    const primary = primaryMentionInText(text, liveMentions);
+    if (primary) {
+      session.focusImageFrame(primary.frameId);
+    }
+    const focusedFrame =
+      (primary && session.imageFrames.find((frame) => frame.id === primary.frameId)) ||
+      session.focusedFrame;
+    const mentionedTargets = liveMentions.map((m) => ({
+      kind: m.kind,
+      label: m.label,
+      mediaId: m.mediaId,
+    }));
     session.setBusy(true);
     session.appendTurn({ id: crypto.randomUUID(), role: "user", text: q });
     setInput("");
+    setCaret(0);
+    setComposerMentions([]);
+    setMentionOpen(false);
     if (inputRef.current) inputRef.current.style.height = "auto";
     try {
       const result = await clientApi.assistantChat(q, session.selectedIds, {
@@ -332,9 +422,14 @@ export function LibraryAssistant({
           fileCount: loc.fileCount,
         })),
         selectedMedia: session.selectedMedia,
-        hasImageTarget: Boolean(session.focusedFrame),
+        hasImageTarget: Boolean(focusedFrame) || mentionedTargets.length > 0,
         focusedMediaId:
-          session.focusedFrame?.kind === "library" ? session.focusedFrame.mediaId : undefined,
+          focusedFrame?.kind === "library"
+            ? focusedFrame.mediaId
+            : primary?.kind === "library"
+              ? primary.mediaId
+              : undefined,
+        mentionedTargets: mentionedTargets.length ? mentionedTargets : undefined,
       });
       pushResult(result);
     } catch (e) {
@@ -426,10 +521,10 @@ export function LibraryAssistant({
                 <h1 className="assistant-title">Assistant</h1>
                 <p className="assistant-subtitle">
                   {contextSummary
-                    ? `${contextSummary} · Click a thumbnail to target it for edits, or × to remove it.`
+                    ? `${contextSummary} · Click a thumbnail to target it, type @ to mention it, or × to remove it.`
                     : contextLabel
                       ? contextLabel
-                      : "Search the library, edit selected or generated photos, and generate media. Ctrl+/ focuses this chat."}
+                      : "Search the library, edit selected or generated photos, and generate media. Type @ to mention a target. Ctrl+/ focuses this chat."}
                 </p>
               </div>
             </div>
@@ -823,6 +918,45 @@ export function LibraryAssistant({
           ) : null}
           <div className="assistant-input-row">
             <div className="assistant-input-wrap">
+              {mentionOpen && filteredMentions.length > 0 ? (
+                <ul
+                  id={mentionListId}
+                  className="assistant-mention-menu"
+                  role="listbox"
+                  aria-label="Mention image"
+                >
+                  {filteredMentions.map((candidate, index) => {
+                    const active = index === mentionHighlight;
+                    return (
+                      <li key={candidate.frameId} role="presentation">
+                        <button
+                          type="button"
+                          role="option"
+                          aria-selected={active}
+                          className={`assistant-mention-option${active ? " assistant-mention-option--active" : ""}`}
+                          onMouseDown={(e) => {
+                            e.preventDefault();
+                            pickMention(candidate);
+                          }}
+                          onMouseEnter={() => setMentionHighlight(index)}
+                        >
+                          {candidate.thumbSrc ? (
+                            <img className="assistant-mention-thumb" src={candidate.thumbSrc} alt="" />
+                          ) : (
+                            <span className="assistant-mention-thumb assistant-mention-thumb--empty" />
+                          )}
+                          <span className="assistant-mention-copy">
+                            <span className="assistant-mention-label">{candidate.label}</span>
+                            <span className="assistant-mention-meta">
+                              {candidate.kind === "library" ? "Selected" : "Generated"}
+                            </span>
+                          </span>
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
+              ) : null}
               <textarea
                 id="assistant-input"
                 ref={inputRef}
@@ -830,13 +964,56 @@ export function LibraryAssistant({
                 rows={1}
                 value={input}
                 disabled={!enabled || session.busy}
-                placeholder="Ask the library…"
+                placeholder={mentionCandidates.length ? "Ask… (@ to target)" : "Ask…"}
                 aria-label="Assistant prompt"
+                aria-autocomplete="list"
+                aria-controls={mentionOpen ? mentionListId : undefined}
+                aria-expanded={mentionOpen && filteredMentions.length > 0}
                 onChange={(e) => {
-                  setInput(e.target.value);
+                  const next = e.target.value;
+                  const nextCaret = e.target.selectionStart ?? next.length;
+                  setInput(next);
+                  setCaret(nextCaret);
+                  setComposerMentions((prev) => mentionsStillInText(next, prev));
+                  syncMentionMenu(next, nextCaret);
                   resizeInput();
                 }}
+                onClick={(e) => {
+                  const nextCaret = e.currentTarget.selectionStart ?? input.length;
+                  setCaret(nextCaret);
+                  syncMentionMenu(input, nextCaret);
+                }}
+                onSelect={(e) => {
+                  const nextCaret = e.currentTarget.selectionStart ?? input.length;
+                  setCaret(nextCaret);
+                  syncMentionMenu(input, nextCaret);
+                }}
                 onKeyDown={(e) => {
+                  if (mentionOpen && filteredMentions.length > 0) {
+                    if (e.key === "ArrowDown") {
+                      e.preventDefault();
+                      setMentionHighlight((i) => Math.min(i + 1, filteredMentions.length - 1));
+                      return;
+                    }
+                    if (e.key === "ArrowUp") {
+                      e.preventDefault();
+                      setMentionHighlight((i) => Math.max(i - 1, 0));
+                      return;
+                    }
+                    if (e.key === "Enter" || e.key === "Tab") {
+                      const chosen = filteredMentions[mentionHighlight];
+                      if (chosen) {
+                        e.preventDefault();
+                        pickMention(chosen);
+                        return;
+                      }
+                    }
+                    if (e.key === "Escape") {
+                      e.preventDefault();
+                      setMentionOpen(false);
+                      return;
+                    }
+                  }
                   if (e.key === "Enter" && !e.shiftKey) {
                     e.preventDefault();
                     void send(input);

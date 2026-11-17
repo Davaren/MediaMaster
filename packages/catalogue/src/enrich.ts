@@ -304,14 +304,21 @@ async function fillMissingLivePhotoMeta(
   const rows = db
     .prepare(
       `SELECT id, relative_path, kind, extension FROM file
-       WHERE missing = 0 AND content_identifier IS NULL
-         AND kind IN ('photo', 'video')
+       WHERE missing = 0 AND kind IN ('photo', 'video')
+         AND (
+           content_identifier IS NULL
+           OR (kind = 'video' AND video_codec IS NULL
+               AND lower(extension) IN ('.mov', '.mp4', '.m4v'))
+         )
        LIMIT 500`,
     )
     .all() as Array<{ id: string; relative_path: string; kind: string; extension: string }>;
   if (!rows.length) return;
   const update = db.prepare(
-    `UPDATE file SET content_identifier = ?, video_codec = COALESCE(?, video_codec) WHERE id = ?`,
+    `UPDATE file SET
+       content_identifier = COALESCE(NULLIF(content_identifier, ''), ?),
+       video_codec = COALESCE(video_codec, ?)
+     WHERE id = ?`,
   );
   for (const row of rows) {
     if (hooks.shouldCancel()) return;
@@ -319,13 +326,13 @@ async function fillMissingLivePhotoMeta(
     try {
       if (row.kind === "photo") {
         const id = await readStillContentIdentifier(abs);
-        update.run(id, null, row.id);
+        update.run(id ?? "", null, row.id);
       } else {
         const qt = readQuickTimeLiveMeta(abs);
         update.run(qt.contentIdentifier ?? "", qt.videoCodec, row.id);
       }
     } catch {
-      update.run("", null, row.id);
+      // Leave existing columns alone on probe failure.
     }
     await new Promise((r) => setImmediate(r));
   }

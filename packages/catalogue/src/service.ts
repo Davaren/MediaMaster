@@ -90,12 +90,15 @@ import {
 import { materializeBackupForScan, resolveCatalogMediaRoot } from "./backups/materialize.js";
 import { applyPhotosSqliteFallback } from "./backups/photosDb.js";
 import { linkMessageAttachments } from "./backups/messageLink.js";
+import { exportPhoneBackupForensic } from "./backups/phoneExport.js";
 import { linkLivePhotos } from "./livePhotos.js";
 import type { IosDecryptContext } from "./backups/iosDecrypt.js";
 import { phoneBrowserPayload, type PhoneBrowserPayload } from "./backups/phoneBrowser.js";
 import {
   getPhoneCalendarEvent,
+  getPhoneCall,
   getPhoneContact,
+  getPhoneMail,
   getPhoneNote,
   listAppChats,
   listAppFiles,
@@ -105,12 +108,15 @@ import {
   mediaRootFor,
   resolveAppFilePath,
   resolveMessageOrigin,
+  resolveVoicemailAudioPath,
   type MessageOrigin,
   type PhoneCalendarDetail,
+  type PhoneCallDetail,
   type PhoneChatMediaResult,
   type PhoneChatMessagesResult,
   type PhoneContactDetail,
   type PhoneListItem,
+  type PhoneMailDetail,
   type PhoneNoteDetail,
 } from "./backups/phoneData.js";
 import {
@@ -125,12 +131,20 @@ import {
   exportEdited,
   getEditProject,
   invalidateFileCaches,
-  repairInPlace,
   revertEditProject,
   rotateInPlace,
   saveEditProject,
   straightenInPlace,
 } from "./edit.js";
+import {
+  applyRepairCandidate,
+  readRepairManifest,
+  recoverFile,
+  recoverFileDir,
+  writeRepairManifest,
+  type RepairManifest,
+  type RepairStrategyId,
+} from "./repairRecovery.js";
 import { exportLibraryPackage, mergeBackupExportPackages } from "./exportLibrary.js";
 import {
   applyOrganizePlan,
@@ -165,7 +179,20 @@ import {
   type PersonFacesSummary,
   type PersonReferencePhoto,
 } from "./faceReference.js";
-import { ingestUploadFile } from "./upload.js";
+import { FACE_OVERLAP_IOU, facesOverlap } from "./faceGeometry.js";
+import { ingestSecureUploadFile, ingestUploadFile } from "./upload.js";
+import {
+  decryptFileBytes,
+  ensureSecureVaultDirs,
+  rewrapVaultCrypto,
+  setupVaultCrypto,
+  unlockVaultCrypto,
+  wipeOpenCache,
+  secureVaultFilePath,
+  secureVaultOpenDir,
+  secureVaultThumbPath,
+  type SecureVaultRow,
+} from "./secureVault.js";
 import { stopAllWatches, stopWatch, watchMount } from "./watch.js";
 import {
   assignFacePersonInOverlay,
@@ -251,6 +278,8 @@ export class CatalogService {
   private browseCache: BrowseCache | null = null;
   private uploads = new Map<string, UploadBatch & { cancel: boolean }>();
   private recentTasks: TaskProgress[] = [];
+  /** In-memory vault DEKs; cleared on lock / process restart. */
+  private vaultSessions = new Map<string, Buffer>();
   onEvent: ProgressListener = () => undefined;
 
   constructor(dataDir: string) {
@@ -263,9 +292,13 @@ export class CatalogService {
 
   /** Finish thumbnail/metadata work left behind when a scan was interrupted. */
   resumePendingEnrichment(): void {
-    const rows = this.registry
-      .prepare(`SELECT id, root_path FROM catalog_registry`)
-      .all() as { id: string; root_path: string }[];
+    const vaultIds = this.listSecureVaultCatalogIds();
+    const rows = (
+      this.registry.prepare(`SELECT id, root_path FROM catalog_registry`).all() as {
+        id: string;
+        root_path: string;
+      }[]
+    ).filter((r) => !vaultIds.has(r.id));
     void this.enrichBacklog(rows);
   }
 
@@ -970,6 +1003,8 @@ export class CatalogService {
       limit: opts.limit,
       catalogDb,
       decrypt,
+      dataDir: this.dataDir,
+      catalogId,
     });
   }
 
@@ -1007,6 +1042,8 @@ export class CatalogService {
       mediaRoot,
       catalogDb,
       decrypt,
+      dataDir: this.dataDir,
+      catalogId,
     });
   }
 
@@ -1076,16 +1113,111 @@ export class CatalogService {
     return detail;
   }
 
+  phoneMailDetail(
+    catalogId: string,
+    mailId: string,
+    opts: { profileId?: string; locationId?: string } = {},
+  ): PhoneMailDetail {
+    const info = this.catalogInfo(catalogId);
+    if (!info) throw Object.assign(new Error("not_found"), { code: "not_found" });
+    const catalogDb = this.getCatalogDb(catalogId);
+    const mediaRoot = mediaRootFor(catalogDb, this.dataDir, catalogId, info.rootPath);
+    const kind = (info.backupKind as BackupKind | null) ?? detectBackupRoot(info.rootPath)?.kind;
+    const decrypt = this.iosDecryptContext(catalogId, opts.profileId, opts.locationId);
+    const detail = getPhoneMail(mailId, {
+      backupRoot: info.rootPath,
+      mediaRoot,
+      kind,
+      catalogDb,
+      decrypt,
+    });
+    if (!detail) throw Object.assign(new Error("mail not found"), { code: "not_found" });
+    return detail;
+  }
+
+  phoneCallDetail(
+    catalogId: string,
+    callId: string,
+    opts: { profileId?: string; locationId?: string } = {},
+  ): PhoneCallDetail {
+    const info = this.catalogInfo(catalogId);
+    if (!info) throw Object.assign(new Error("not_found"), { code: "not_found" });
+    const catalogDb = this.getCatalogDb(catalogId);
+    const mediaRoot = mediaRootFor(catalogDb, this.dataDir, catalogId, info.rootPath);
+    const kind = (info.backupKind as BackupKind | null) ?? detectBackupRoot(info.rootPath)?.kind;
+    const decrypt = this.iosDecryptContext(catalogId, opts.profileId, opts.locationId);
+    const detail = getPhoneCall(callId, {
+      backupRoot: info.rootPath,
+      mediaRoot,
+      kind,
+      catalogDb,
+      decrypt,
+    });
+    if (!detail) throw Object.assign(new Error("call not found"), { code: "not_found" });
+    return detail;
+  }
+
+  phoneVoicemailAudioPath(
+    catalogId: string,
+    voicemailId: string,
+    opts: { profileId?: string; locationId?: string } = {},
+  ): string | null {
+    const info = this.catalogInfo(catalogId);
+    if (!info) return null;
+    const catalogDb = this.getCatalogDb(catalogId);
+    const mediaRoot = mediaRootFor(catalogDb, this.dataDir, catalogId, info.rootPath);
+    const decrypt = this.iosDecryptContext(catalogId, opts.profileId, opts.locationId);
+    return resolveVoicemailAudioPath(voicemailId, {
+      backupRoot: info.rootPath,
+      mediaRoot,
+      decrypt,
+    });
+  }
+
   phoneAppChats(
     catalogId: string,
-    app: "whatsapp" | "telegram",
-    opts: { profileId?: string; locationId?: string } = {},
+    app: string,
+    opts: { profileId?: string; locationId?: string; appKey?: string } = {},
   ) {
     const info = this.catalogInfo(catalogId);
     if (!info) throw Object.assign(new Error("not_found"), { code: "not_found" });
-    const mediaRoot = mediaRootFor(this.getCatalogDb(catalogId), this.dataDir, catalogId, info.rootPath);
+    const catalogDb = this.getCatalogDb(catalogId);
+    const mediaRoot = mediaRootFor(catalogDb, this.dataDir, catalogId, info.rootPath);
     const decrypt = this.iosDecryptContext(catalogId, opts.profileId, opts.locationId);
-    return listAppChats(app, { backupRoot: info.rootPath, mediaRoot, decrypt });
+    return listAppChats(app, {
+      backupRoot: info.rootPath,
+      mediaRoot,
+      decrypt,
+      dataDir: this.dataDir,
+      catalogId,
+      appKey: opts.appKey,
+      catalogDb,
+    });
+  }
+
+  phoneUnlockApp(
+    catalogId: string,
+    app: string,
+    opts: { key: string; profileId?: string; locationId?: string; remember?: boolean } ,
+  ): { ok: boolean; reason?: string } {
+    const info = this.catalogInfo(catalogId);
+    if (!info) throw Object.assign(new Error("not_found"), { code: "not_found" });
+    // Persist app key in meta for subsequent reads
+    this.setMeta(catalogId, `app_key_${app}`, opts.key);
+    if (opts.remember && opts.locationId && opts.profileId) {
+      setRememberedPassword(
+        this.getOverlayDb(opts.profileId),
+        this.dataDir,
+        `${opts.locationId}:app:${app}`,
+        opts.key,
+      );
+    }
+    const chats = this.phoneAppChats(catalogId, app, {
+      profileId: opts.profileId,
+      locationId: opts.locationId,
+      appKey: opts.key,
+    });
+    return { ok: true, reason: chats.length ? undefined : "unlocked but no chats readable yet" };
   }
 
   phoneAppFiles(catalogId: string, appId: string, subpath?: string) {
@@ -1517,15 +1649,42 @@ export class CatalogService {
       if (smart) effective = { ...smart, ...filter, smartAlbumId: undefined };
     }
 
+    const vaultCatalogId = this.getSecureVaultCatalogId(profileId);
+    if (effective.secureVault) {
+      if (!vaultCatalogId) {
+        return { items: [], total: 0, revision: 0, mapPoints: [] };
+      }
+      if (!this.vaultSessions.has(profileId)) {
+        const err = new Error("Vault is locked");
+        (err as Error & { code: string }).code = "vault_locked";
+        throw err;
+      }
+      catalogIds = [vaultCatalogId];
+      // Vault items are plain uploads — strip library/backup filters that would hide them all.
+      effective = {
+        sort: effective.sort,
+        kind: effective.kind,
+        text: effective.text,
+        secureVault: true,
+        hideLiveCompanions: effective.hideLiveCompanions,
+        showStackMembers: effective.showStackMembers,
+        limit: effective.limit,
+        offset: effective.offset,
+        nsfwMode: effective.nsfwMode,
+      };
+    } else if (vaultCatalogId) {
+      catalogIds = catalogIds.filter((id) => id !== vaultCatalogId);
+    }
+
     if (effective.recentlyDeleted) {
-      const deleted = listRecentlyDeleted(overlay, profileId);
+      const deleted = this.listDeleted(profileId);
       return {
         items: deleted.map((d) => ({
           id: d.fileId,
           catalogId: d.catalogId,
           relativePath: d.originalRelativePath,
           name: d.name,
-          kind: "photo" as const,
+          kind: d.kind ?? ("photo" as const),
           size: 0,
           mtime: d.trashedAt,
           width: null,
@@ -1540,8 +1699,8 @@ export class CatalogService {
           gpsLat: null,
           gpsLon: null,
           missing: true,
-          raw: false,
-          hasThumb: false,
+          raw: !!d.raw,
+          hasThumb: !!d.hasThumb,
           nsfw: false,
         })),
         total: deleted.length,
@@ -2268,7 +2427,43 @@ export class CatalogService {
   }
 
   listDeleted(profileId: string): RecentlyDeletedItem[] {
-    return listRecentlyDeleted(this.getOverlayDb(profileId), profileId);
+    return listRecentlyDeleted(this.getOverlayDb(profileId), profileId).map((d) => {
+      try {
+        const row = this.getCatalogDb(d.catalogId)
+          .prepare(`SELECT has_thumb, kind, is_raw FROM file WHERE id = ?`)
+          .get(d.fileId) as { has_thumb: number; kind: string; is_raw: number } | undefined;
+        if (!row) return d;
+        const thumbPath = path.join(cacheDir(this.dataDir, d.catalogId), `${d.fileId}.jpg`);
+        const kind =
+          row.kind === "photo" || row.kind === "video" || row.kind === "audio"
+            ? row.kind
+            : ("photo" as const);
+        return {
+          ...d,
+          kind,
+          raw: !!row.is_raw,
+          hasThumb: !!row.has_thumb || fs.existsSync(thumbPath),
+        };
+      } catch {
+        return d;
+      }
+    });
+  }
+
+  /** True when the file is in this profile's Recently deleted (allows media/thumb access). */
+  getRecentlyDeletedFile(
+    profileId: string,
+    catalogId: string,
+    fileId: string,
+  ): { name: string; holdingPath: string | null } | null {
+    const row = this.getOverlayDb(profileId)
+      .prepare(
+        `SELECT name, holding_path FROM recently_deleted
+         WHERE profile_id = ? AND catalog_id = ? AND file_id = ?`,
+      )
+      .get(profileId, catalogId, fileId) as { name: string; holding_path: string | null } | undefined;
+    if (!row) return null;
+    return { name: row.name, holdingPath: row.holding_path };
   }
 
   restore(profileId: string, deletedId: string): { ok: boolean; message?: string } {
@@ -2309,6 +2504,197 @@ export class CatalogService {
     });
   }
 
+  // —— Secure vault ——
+  private readSecureVaultRow(profileId: string): SecureVaultRow | null {
+    const overlay = this.getOverlayDb(profileId);
+    const row = overlay
+      .prepare(
+        `SELECT catalog_id, salt, wrapped_dek, kdf_n, kdf_r, kdf_p, created_at FROM secure_vault WHERE id = 1`,
+      )
+      .get() as
+      | {
+          catalog_id: string;
+          salt: Buffer;
+          wrapped_dek: string;
+          kdf_n: number;
+          kdf_r: number;
+          kdf_p: number;
+          created_at: number;
+        }
+      | undefined;
+    if (!row) return null;
+    return {
+      catalog_id: row.catalog_id,
+      salt: Buffer.isBuffer(row.salt) ? row.salt : Buffer.from(row.salt),
+      wrapped_dek: row.wrapped_dek,
+      kdf_n: row.kdf_n,
+      kdf_r: row.kdf_r,
+      kdf_p: row.kdf_p,
+      created_at: row.created_at,
+    };
+  }
+
+  getSecureVaultCatalogId(profileId: string): string | null {
+    return this.readSecureVaultRow(profileId)?.catalog_id ?? null;
+  }
+
+  isSecureVaultCatalog(profileId: string, catalogId: string): boolean {
+    const id = this.getSecureVaultCatalogId(profileId);
+    return !!id && id === catalogId;
+  }
+
+  listSecureVaultCatalogIds(): Set<string> {
+    const ids = new Set<string>();
+    const profilesDir = path.join(this.dataDir, "profiles");
+    if (!fs.existsSync(profilesDir)) return ids;
+    for (const name of fs.readdirSync(profilesDir)) {
+      try {
+        const id = this.getSecureVaultCatalogId(name);
+        if (id) ids.add(id);
+      } catch {
+        /* ignore */
+      }
+    }
+    return ids;
+  }
+
+  secureVaultStatus(profileId: string): {
+    configured: boolean;
+    unlocked: boolean;
+    catalogId: string | null;
+  } {
+    const row = this.readSecureVaultRow(profileId);
+    return {
+      configured: !!row,
+      unlocked: this.vaultSessions.has(profileId),
+      catalogId: row?.catalog_id ?? null,
+    };
+  }
+
+  async setupSecureVault(
+    profileId: string,
+    passphrase: string,
+  ): Promise<{ configured: boolean; unlocked: boolean; catalogId: string }> {
+    if (this.readSecureVaultRow(profileId)) {
+      const err = new Error("Vault already configured");
+      (err as Error & { code: string }).code = "conflict";
+      throw err;
+    }
+    const cryptoSetup = await setupVaultCrypto(passphrase);
+    const root = ensureSecureVaultDirs(this.dataDir, profileId);
+    const created = findOrCreateCatalog(this.registry, root);
+    this.getCatalogDb(created.catalogId);
+    const overlay = this.getOverlayDb(profileId);
+    overlay
+      .prepare(
+        `INSERT INTO secure_vault(id, catalog_id, salt, wrapped_dek, kdf_n, kdf_r, kdf_p, created_at)
+         VALUES (1, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        created.catalogId,
+        cryptoSetup.salt,
+        cryptoSetup.wrappedDek,
+        cryptoSetup.kdf.n,
+        cryptoSetup.kdf.r,
+        cryptoSetup.kdf.p,
+        Date.now(),
+      );
+    this.vaultSessions.set(profileId, cryptoSetup.dek);
+    return { configured: true, unlocked: true, catalogId: created.catalogId };
+  }
+
+  async unlockSecureVault(
+    profileId: string,
+    passphrase: string,
+  ): Promise<{ unlocked: boolean; catalogId: string }> {
+    const row = this.readSecureVaultRow(profileId);
+    if (!row) {
+      const err = new Error("Vault not configured");
+      (err as Error & { code: string }).code = "not_found";
+      throw err;
+    }
+    const dek = await unlockVaultCrypto(passphrase, row);
+    this.vaultSessions.set(profileId, dek);
+    ensureSecureVaultDirs(this.dataDir, profileId);
+    return { unlocked: true, catalogId: row.catalog_id };
+  }
+
+  lockSecureVault(profileId: string): { locked: boolean } {
+    this.vaultSessions.delete(profileId);
+    wipeOpenCache(this.dataDir, profileId);
+    return { locked: true };
+  }
+
+  async changeSecureVaultPassphrase(
+    profileId: string,
+    oldPassphrase: string,
+    newPassphrase: string,
+  ): Promise<{ ok: boolean }> {
+    const row = this.readSecureVaultRow(profileId);
+    if (!row) {
+      const err = new Error("Vault not configured");
+      (err as Error & { code: string }).code = "not_found";
+      throw err;
+    }
+    const next = await rewrapVaultCrypto(oldPassphrase, newPassphrase, row);
+    this.getOverlayDb(profileId)
+      .prepare(
+        `UPDATE secure_vault SET salt = ?, wrapped_dek = ?, kdf_n = ?, kdf_r = ?, kdf_p = ? WHERE id = 1`,
+      )
+      .run(next.salt, next.wrappedDek, next.kdf.n, next.kdf.r, next.kdf.p);
+    this.vaultSessions.set(profileId, next.dek);
+    return { ok: true };
+  }
+
+  requireVaultDek(profileId: string): Buffer {
+    const dek = this.vaultSessions.get(profileId);
+    if (!dek) {
+      const err = new Error("Vault is locked");
+      (err as Error & { code: string }).code = "vault_locked";
+      throw err;
+    }
+    return dek;
+  }
+
+  /**
+   * Decrypt a vault ciphertext into `.open/` for serving. Returns plaintext path + content type.
+   */
+  materializeSecureOpen(
+    profileId: string,
+    fileId: string,
+    opts: { variant: "original" | "thumb" | "preview"; name: string; extension: string },
+  ): { path: string; contentType: string } {
+    const dek = this.requireVaultDek(profileId);
+    const openDir = secureVaultOpenDir(this.dataDir, profileId);
+    if (opts.variant === "thumb" || opts.variant === "preview") {
+      const encThumb = secureVaultThumbPath(this.dataDir, profileId, fileId);
+      const out = path.join(openDir, `${fileId}.jpg`);
+      if (!fs.existsSync(out)) {
+        if (!fs.existsSync(encThumb)) {
+          const err = new Error("Thumb not found");
+          (err as Error & { code: string }).code = "not_found";
+          throw err;
+        }
+        const plain = decryptFileBytes(dek, fs.readFileSync(encThumb));
+        fs.writeFileSync(out, plain);
+      }
+      return { path: out, contentType: "image/jpeg" };
+    }
+    const enc = secureVaultFilePath(this.dataDir, profileId, fileId);
+    if (!fs.existsSync(enc)) {
+      const err = new Error("Media not found");
+      (err as Error & { code: string }).code = "not_found";
+      throw err;
+    }
+    const ext = opts.extension || path.extname(opts.name) || "";
+    const out = path.join(openDir, `${fileId}${ext}`);
+    if (!fs.existsSync(out)) {
+      const plain = decryptFileBytes(dek, fs.readFileSync(enc));
+      fs.writeFileSync(out, plain);
+    }
+    return { path: out, contentType: guessContentType(opts.name) };
+  }
+
   // —— Upload ——
   startUpload(batch: Omit<UploadBatch, "files" | "state"> & { files: UploadFileProgress[] }): UploadBatch {
     const full: UploadBatch & { cancel: boolean } = {
@@ -2341,13 +2727,27 @@ export class CatalogService {
       };
       return file;
     }
-    const info = this.catalogInfo(batch.catalogId);
-    if (!info || info.offline) {
+
+    const secure = !!batch.secure;
+    if (!secure) {
+      const info = this.catalogInfo(batch.catalogId);
+      if (!info || info.offline) {
+        const file: UploadFileProgress = {
+          name: path.basename(opts.relativePath),
+          relativePath: opts.relativePath,
+          state: "failure",
+          message: "Location offline",
+        };
+        batch.files[opts.index] = file;
+        this.onEvent({ type: "upload.progress", upload: { ...batch } });
+        return file;
+      }
+    } else if (!this.vaultSessions.has(batch.profileId)) {
       const file: UploadFileProgress = {
         name: path.basename(opts.relativePath),
         relativePath: opts.relativePath,
         state: "failure",
-        message: "Location offline",
+        message: "Vault is locked",
       };
       batch.files[opts.index] = file;
       this.onEvent({ type: "upload.progress", upload: { ...batch } });
@@ -2371,15 +2771,29 @@ export class CatalogService {
       return batch.files[opts.index];
     }
 
-    const result = await ingestUploadFile({
-      catalogDb: this.getCatalogDb(batch.catalogId),
-      catalogId: batch.catalogId,
-      rootPath: info.rootPath,
-      dataDir: this.dataDir,
-      relativeUnderUploads: opts.relativePath,
-      bytes: opts.bytes,
-      duplicatePolicy: batch.duplicatePolicy,
-    });
+    const overlayDb = this.getOverlayDb(batch.profileId);
+    const result = secure
+      ? await ingestSecureUploadFile({
+          catalogDb: this.getCatalogDb(batch.catalogId),
+          catalogId: batch.catalogId,
+          profileId: batch.profileId,
+          dataDir: this.dataDir,
+          dek: this.requireVaultDek(batch.profileId),
+          relativeUnderUploads: opts.relativePath,
+          bytes: opts.bytes,
+          duplicatePolicy: batch.duplicatePolicy,
+          overlayDb,
+        })
+      : await ingestUploadFile({
+          catalogDb: this.getCatalogDb(batch.catalogId),
+          catalogId: batch.catalogId,
+          rootPath: this.catalogInfo(batch.catalogId)!.rootPath,
+          dataDir: this.dataDir,
+          relativeUnderUploads: opts.relativePath,
+          bytes: opts.bytes,
+          duplicatePolicy: batch.duplicatePolicy,
+          overlayDb,
+        });
 
     const file: UploadFileProgress = {
       name: path.basename(opts.relativePath),
@@ -2397,6 +2811,9 @@ export class CatalogService {
     }
 
     this.onEvent({ type: "upload.progress", upload: { ...batch } });
+    if (result.state === "success") {
+      this.browseCache = null;
+    }
     this.onEvent({
       type: "catalog.changed",
       profileId: batch.profileId,
@@ -2507,21 +2924,361 @@ export class CatalogService {
   }
 
   async repairFile(profileId: string, catalogId: string, fileId: string) {
+    const task = this.startRepairRecover(catalogId, profileId, {
+      fileIds: [fileId],
+      scopeMode: "all",
+      aiFillGreen: false,
+    });
+    return { ok: true, task, message: "repair_recover_started" };
+  }
+
+  /** Resolve sibling absolute paths that share an exact-duplicate group with fileId. */
+  private siblingPathsFor(catalogId: string, fileId: string, rootPath: string): string[] {
+    const db = this.getCatalogDb(catalogId);
+    const groups = findExactDuplicates(db);
+    const group = groups.find((g) => g.fileIds.includes(fileId));
+    if (!group) return [];
+    const paths: string[] = [];
+    for (const id of group.fileIds) {
+      if (id === fileId) continue;
+      const row = db
+        .prepare(`SELECT relative_path, missing FROM file WHERE id = ?`)
+        .get(id) as { relative_path: string; missing: number } | undefined;
+      if (!row || row.missing) continue;
+      paths.push(path.join(rootPath, row.relative_path));
+    }
+    return paths;
+  }
+
+  private eligibleRepairRows(
+    catalogId: string,
+    fileIds?: string[],
+  ): Array<{ id: string; relative_path: string; extension: string }> {
+    const db = this.getCatalogDb(catalogId);
+    if (fileIds?.length) {
+      const out: Array<{ id: string; relative_path: string; extension: string }> = [];
+      for (const id of fileIds) {
+        const row = db
+          .prepare(
+            `SELECT id, relative_path, extension, kind, is_raw, missing FROM file WHERE id = ?`,
+          )
+          .get(id) as
+          | {
+              id: string;
+              relative_path: string;
+              extension: string;
+              kind: string;
+              is_raw: number;
+              missing: number;
+            }
+          | undefined;
+        if (!row || row.missing || row.is_raw || row.kind !== "photo") continue;
+        out.push({ id: row.id, relative_path: row.relative_path, extension: row.extension });
+      }
+      return out;
+    }
+    return db
+      .prepare(
+        `SELECT id, relative_path, extension FROM file
+         WHERE missing = 0 AND kind = 'photo' AND is_raw = 0
+           AND lower(extension) IN ('.jpg','.jpeg','.jpe','.jfif','.png','.webp','.bmp','.dib','.heic','.heif')`,
+      )
+      .all() as Array<{ id: string; relative_path: string; extension: string }>;
+  }
+
+  startRepairRecover(
+    catalogId: string,
+    profileId: string,
+    opts: {
+      fileIds?: string[];
+      scopeMode?: "unhealthy" | "all";
+      strategies?: RepairStrategyId[];
+      aiFillGreen?: boolean;
+    } = {},
+  ): TaskProgress {
     const info = this.catalogInfo(catalogId);
-    if (!info) throw Object.assign(new Error("not_found"), { code: "not_found" });
-    const row = this.getCatalogDb(catalogId)
-      .prepare(`SELECT relative_path, is_raw, kind FROM file WHERE id = ?`)
-      .get(fileId) as { relative_path: string; is_raw: number; kind: string } | undefined;
-    if (!row || row.is_raw || row.kind !== "photo") {
-      throw Object.assign(new Error("unsupported"), { code: "invalid" });
+    if (!info || info.offline) throw Object.assign(new Error("offline"), { code: "invalid" });
+    if (this.active) {
+      return this.taskSnapshot(
+        this.active.taskId,
+        this.active.catalogId,
+        this.active.profileId,
+        "running",
+        this.active.taskType || "source_scan",
+      );
     }
-    const abs = path.join(info.rootPath, row.relative_path);
-    const result = await repairInPlace(abs);
-    if (result.ok) {
-      invalidateFileCaches(this.getCatalogDb(catalogId), this.dataDir, catalogId, fileId);
-      this.audit(catalogId, profileId, "repair", fileId, {});
+    const scopeMode = opts.scopeMode ?? "unhealthy";
+    const aiFillGreen =
+      opts.aiFillGreen ?? (opts.fileIds?.length ? true : false);
+    const taskId = newId();
+    this.active = {
+      taskId,
+      catalogId,
+      profileId,
+      cancel: false,
+      taskType: "repair_recover",
+    };
+    const task = this.taskSnapshot(
+      taskId,
+      catalogId,
+      profileId,
+      "running",
+      "recovering",
+      0,
+      undefined,
+      "repair_recover",
+    );
+    this.emitTask("task.progress", task);
+    const rows = this.eligibleRepairRows(catalogId, opts.fileIds);
+    const cacheRoot = cacheDir(this.dataDir, catalogId);
+    void (async () => {
+      const fileResults: RepairManifest["files"] = [];
+      let recovered = 0;
+      let failed = 0;
+      let skipped = 0;
+      let done = 0;
+      for (const row of rows) {
+        if (this.active?.cancel) break;
+        const abs = path.join(info.rootPath, row.relative_path);
+        const outDir = recoverFileDir(cacheRoot, taskId, row.id);
+        try {
+          const result = await recoverFile({
+            fileId: row.id,
+            absPath: abs,
+            extension: row.extension || path.extname(row.relative_path),
+            thumbPath: path.join(cacheRoot, `${row.id}.jpg`),
+            siblingPaths: this.siblingPathsFor(catalogId, row.id, info.rootPath),
+            outDir,
+            enabledStrategies: opts.strategies,
+            aiFillGreen,
+          });
+          if (scopeMode === "unhealthy" && result.status === "skipped_healthy") {
+            skipped += 1;
+            // Drop empty out dir for healthy skips
+            try {
+              fs.rmSync(outDir, { recursive: true, force: true });
+            } catch {
+              /* ignore */
+            }
+          } else {
+            fileResults.push(result);
+            if (result.status === "candidates") recovered += 1;
+            else if (result.status === "skipped_healthy") skipped += 1;
+            else failed += 1;
+          }
+        } catch (e) {
+          failed += 1;
+          fileResults.push({
+            fileId: row.id,
+            status: "failed",
+            probe: {
+              healthy: false,
+              width: 0,
+              height: 0,
+              fillRatio: 1,
+              goodHeight: 0,
+              goodWidth: 0,
+              missingEoi: false,
+              error: e instanceof Error ? e.message : String(e),
+            },
+            candidates: [],
+            errors: [e instanceof Error ? e.message : String(e)],
+          });
+        }
+        done += 1;
+        this.emitTask(
+          "task.progress",
+          this.taskSnapshot(
+            taskId,
+            catalogId,
+            profileId,
+            "running",
+            "recovering",
+            done / Math.max(1, rows.length),
+            `Recovered ${recovered} · skipped ${skipped} · failed ${failed}`,
+            "repair_recover",
+          ),
+        );
+      }
+      const manifest: RepairManifest = {
+        jobId: taskId,
+        catalogId,
+        createdAt: Date.now(),
+        scopeMode,
+        aiFillGreen,
+        files: fileResults,
+        recovered,
+        failed,
+        skipped,
+        total: rows.length,
+      };
+      writeRepairManifest(cacheRoot, manifest);
+      const summary = {
+        jobId: taskId,
+        recovered,
+        failed,
+        skipped,
+        total: rows.length,
+        items: fileResults.slice(0, 40).map((f) => ({
+          fileId: f.fileId,
+          status: f.status,
+          candidates: f.candidates.map((c) => c.strategyId),
+        })),
+      };
+      this.emitTask(
+        "task.finished",
+        this.taskSnapshot(
+          taskId,
+          catalogId,
+          profileId,
+          this.active?.cancel ? "cancelled" : "done",
+          "finished",
+          1,
+          JSON.stringify(summary),
+          "repair_recover",
+        ),
+      );
+      if (this.active?.taskId === taskId) this.active = null;
+    })();
+    return task;
+  }
+
+  startRepairScan(catalogId: string, profileId: string): TaskProgress {
+    return this.startRepairRecover(catalogId, profileId, {
+      scopeMode: "unhealthy",
+      aiFillGreen: false,
+    });
+  }
+
+  getRepairManifest(catalogId: string, jobId: string): RepairManifest | null {
+    return readRepairManifest(cacheDir(this.dataDir, catalogId), jobId);
+  }
+
+  resolveRepairCandidatePath(
+    catalogId: string,
+    jobId: string,
+    fileId: string,
+    strategyId: string,
+    preview = false,
+  ): string | null {
+    const manifest = this.getRepairManifest(catalogId, jobId);
+    const file = manifest?.files.find((f) => f.fileId === fileId);
+    const cand = file?.candidates.find((c) => c.strategyId === strategyId);
+    if (!cand) return null;
+    const dir = recoverFileDir(cacheDir(this.dataDir, catalogId), jobId, fileId);
+    const name = preview ? cand.previewFileName : cand.fileName;
+    const abs = path.join(dir, name);
+    return fs.existsSync(abs) ? abs : null;
+  }
+
+  startRepairApply(
+    catalogId: string,
+    profileId: string,
+    jobId: string,
+    selections: Array<{ fileId: string; strategyId: string }>,
+  ): TaskProgress {
+    const info = this.catalogInfo(catalogId);
+    if (!info || info.offline) throw Object.assign(new Error("offline"), { code: "invalid" });
+    if (this.active) {
+      return this.taskSnapshot(
+        this.active.taskId,
+        this.active.catalogId,
+        this.active.profileId,
+        "running",
+        this.active.taskType || "source_scan",
+      );
     }
-    return result;
+    const manifest = this.getRepairManifest(catalogId, jobId);
+    if (!manifest) throw Object.assign(new Error("manifest_not_found"), { code: "not_found" });
+    const taskId = newId();
+    this.active = {
+      taskId,
+      catalogId,
+      profileId,
+      cancel: false,
+      taskType: "repair_apply",
+    };
+    const task = this.taskSnapshot(
+      taskId,
+      catalogId,
+      profileId,
+      "running",
+      "applying",
+      0,
+      undefined,
+      "repair_apply",
+    );
+    this.emitTask("task.progress", task);
+    void (async () => {
+      let done = 0;
+      let applied = 0;
+      const errors: string[] = [];
+      for (const sel of selections) {
+        if (this.active?.cancel) break;
+        try {
+          const fileRow = this.getCatalogDb(catalogId)
+            .prepare(`SELECT relative_path FROM file WHERE id = ?`)
+            .get(sel.fileId) as { relative_path: string } | undefined;
+          const candPath = this.resolveRepairCandidatePath(
+            catalogId,
+            jobId,
+            sel.fileId,
+            sel.strategyId,
+            false,
+          );
+          if (!fileRow || !candPath) {
+            errors.push(`${sel.fileId}: candidate missing`);
+          } else {
+            const abs = path.join(info.rootPath, fileRow.relative_path);
+            await applyRepairCandidate({
+              originalPath: abs,
+              candidatePath: candPath,
+              copyMetadataFrom: abs,
+            });
+            invalidateFileCaches(this.getCatalogDb(catalogId), this.dataDir, catalogId, sel.fileId);
+            const fileEntry = manifest.files.find((f) => f.fileId === sel.fileId);
+            const cand = fileEntry?.candidates.find((c) => c.strategyId === sel.strategyId);
+            this.audit(catalogId, profileId, "repair", sel.fileId, {
+              strategy: sel.strategyId,
+              jobId,
+              fidelity: cand?.fidelity,
+            });
+            applied += 1;
+          }
+        } catch (e) {
+          errors.push(`${sel.fileId}: ${e instanceof Error ? e.message : String(e)}`);
+        }
+        done += 1;
+        this.emitTask(
+          "task.progress",
+          this.taskSnapshot(
+            taskId,
+            catalogId,
+            profileId,
+            "running",
+            "applying",
+            done / Math.max(1, selections.length),
+            `Applied ${applied}/${selections.length}`,
+            "repair_apply",
+          ),
+        );
+      }
+      this.emitTask(
+        "task.finished",
+        this.taskSnapshot(
+          taskId,
+          catalogId,
+          profileId,
+          this.active?.cancel ? "cancelled" : "done",
+          "finished",
+          1,
+          JSON.stringify({ applied, total: selections.length, errors: errors.slice(0, 20), jobId }),
+          "repair_apply",
+        ),
+      );
+      if (this.active?.taskId === taskId) this.active = null;
+    })();
+    return task;
   }
 
   async resolveEditedMedia(
@@ -2600,6 +3357,24 @@ export class CatalogService {
       reset: true,
     });
     return result;
+  }
+
+  exportPhoneForensic(
+    catalogId: string,
+    outDir: string,
+    opts: { profileId?: string; locationId?: string } = {},
+  ) {
+    const info = this.catalogInfo(catalogId);
+    if (!info) throw Object.assign(new Error("not_found"), { code: "not_found" });
+    const decrypt = this.iosDecryptContext(catalogId, opts.profileId, opts.locationId);
+    return exportPhoneBackupForensic({
+      catalogDb: this.getCatalogDb(catalogId),
+      backupRoot: info.rootPath,
+      dataDir: this.dataDir,
+      catalogId,
+      outDir,
+      decrypt,
+    });
   }
 
   exportLibrary(catalogId: string, outDir: string, fileIds?: string[]) {
@@ -2853,12 +3628,19 @@ export class CatalogService {
 
   listPhotoIdsForScan(
     catalogId: string,
-    opts: { force?: boolean; alreadyEmbeddedFileIds?: string[] } = {},
+    opts: {
+      force?: boolean;
+      alreadyEmbeddedFileIds?: string[];
+      includeVideos?: boolean;
+    } = {},
   ): string[] {
     const db = this.getCatalogDb(catalogId);
+    const kindSql = opts.includeVideos
+      ? `kind IN ('photo','video')`
+      : `kind = 'photo'`;
     const rows = db
       .prepare(
-        `SELECT id FROM file WHERE missing = 0 AND kind = 'photo' ORDER BY relative_path`,
+        `SELECT id FROM file WHERE missing = 0 AND ${kindSql} ORDER BY relative_path`,
       )
       .all() as Array<{ id: string }>;
     if (opts.force) return rows.map((r) => r.id);
@@ -2874,6 +3656,19 @@ export class CatalogService {
     );
     for (const id of opts.alreadyEmbeddedFileIds ?? []) withOnnx.add(id);
     return rows.map((r) => r.id).filter((id) => !withOnnx.has(id));
+  }
+
+  /** Kind + duration (+ name) for analyze video seek planning. */
+  getFileAnalyzeMeta(
+    catalogId: string,
+    fileId: string,
+  ): { kind: string; duration: number | null; name: string | null } | null {
+    const db = this.getCatalogDb(catalogId);
+    const row = db
+      .prepare(`SELECT kind, duration, name FROM file WHERE id = ?`)
+      .get(fileId) as { kind: string; duration: number | null; name: string } | undefined;
+    if (!row) return null;
+    return { kind: row.kind, duration: row.duration ?? null, name: row.name ?? null };
   }
 
   assignFacePerson(profileId: string, faceId: string, personId: string): void {
@@ -3133,6 +3928,25 @@ export class CatalogService {
       }
     }
 
+    // Keep manual + assigned boxes; skip new detections that heavily overlap them.
+    const keptByFile = new Map<string, Array<{ x: number; y: number; w: number; h: number }>>();
+    for (const fileId of fileIds) {
+      const kept = db
+        .prepare(`SELECT id, x, y, w, h, origin FROM face_detection WHERE file_id = ?`)
+        .all(fileId) as Array<{
+        id: string;
+        x: number;
+        y: number;
+        w: number;
+        h: number;
+        origin: string | null;
+      }>;
+      keptByFile.set(
+        fileId,
+        kept.map((row) => ({ x: row.x, y: row.y, w: row.w, h: row.h })),
+      );
+    }
+
     const insert = db.prepare(
       `INSERT OR REPLACE INTO face_detection(id, file_id, x, y, w, h, embedding, tier, created_at, origin)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -3143,6 +3957,13 @@ export class CatalogService {
     );
     let n = 0;
     for (const face of faces) {
+      const kept = keptByFile.get(face.fileId) ?? [];
+      const overlapsKept =
+        face.origin !== "manual" &&
+        face.source !== "manual" &&
+        kept.some((box) => facesOverlap(box, face, FACE_OVERLAP_IOU));
+      if (overlapsKept) continue;
+
       const id = face.id || newId();
       let embedding: Buffer | null = face.embedding ?? null;
       if (!embedding && face.embeddingBase64) {
@@ -3167,6 +3988,8 @@ export class CatalogService {
         origin,
       );
       assign.run(id);
+      kept.push({ x: face.x, y: face.y, w: face.w, h: face.h });
+      keptByFile.set(face.fileId, kept);
       n += 1;
     }
     return n;
@@ -3212,20 +4035,44 @@ export class CatalogService {
   }
 
   deleteManualFace(catalogId: string, profileId: string, faceId: string): void {
+    this.deleteFace(catalogId, profileId, faceId);
+  }
+
+  deleteFace(catalogId: string, profileId: string, faceId: string): void {
     const db = this.getCatalogDb(catalogId);
     const row = db
-      .prepare(`SELECT origin FROM face_detection WHERE id = ?`)
-      .get(faceId) as { origin: string | null } | undefined;
+      .prepare(`SELECT id FROM face_detection WHERE id = ?`)
+      .get(faceId) as { id: string } | undefined;
     if (!row) throw Object.assign(new Error("Face not found"), { code: "not_found" });
-    if (row.origin !== "manual") {
-      throw Object.assign(new Error("Only manual faces can be deleted this way"), { code: "invalid" });
-    }
     db.prepare(`DELETE FROM face_detection WHERE id = ?`).run(faceId);
     const overlay = this.getOverlayDb(profileId);
     overlay.prepare(`DELETE FROM face_assignment WHERE face_id = ?`).run(faceId);
     overlay
       .prepare(`UPDATE person SET thumbnail_face_id = NULL WHERE thumbnail_face_id = ?`)
       .run(faceId);
+  }
+
+  updateFaceBox(
+    catalogId: string,
+    faceId: string,
+    box: { x: number; y: number; w: number; h: number },
+  ): void {
+    const db = this.getCatalogDb(catalogId);
+    const row = db
+      .prepare(`SELECT id FROM face_detection WHERE id = ?`)
+      .get(faceId) as { id: string } | undefined;
+    if (!row) throw Object.assign(new Error("Face not found"), { code: "not_found" });
+    const x = Math.min(1, Math.max(0, box.x));
+    const y = Math.min(1, Math.max(0, box.y));
+    const w = Math.min(1 - x, Math.max(0.02, box.w));
+    const h = Math.min(1 - y, Math.max(0.02, box.h));
+    db.prepare(`UPDATE face_detection SET x = ?, y = ?, w = ?, h = ? WHERE id = ?`).run(
+      x,
+      y,
+      w,
+      h,
+      faceId,
+    );
   }
 
   updateFaceEmbedding(
@@ -3538,73 +4385,6 @@ export class CatalogService {
     return removeListedEmptyFolders(info.rootPath, rel);
   }
 
-  startRepairScan(catalogId: string, profileId: string): TaskProgress {
-    const info = this.catalogInfo(catalogId);
-    if (!info || info.offline) throw Object.assign(new Error("offline"), { code: "invalid" });
-    if (this.active) {
-      return this.taskSnapshot(
-        this.active.taskId,
-        this.active.catalogId,
-        this.active.profileId,
-        "running",
-        this.active.taskType || "source_scan",
-      );
-    }
-    const taskId = newId();
-    this.active = {
-      taskId,
-      catalogId,
-      profileId,
-      cancel: false,
-      taskType: "repair_scan",
-    };
-    const task = this.taskSnapshot(taskId, catalogId, profileId, "running", "repairing", 0, undefined, "repair_scan");
-    this.emitTask("task.progress", task);
-    const db = this.getCatalogDb(catalogId);
-    const rows = db
-      .prepare(
-        `SELECT id, relative_path FROM file WHERE missing = 0 AND kind = 'photo' AND extension IN ('.jpg','.jpeg','.png')`,
-      )
-      .all() as Array<{ id: string; relative_path: string }>;
-    void (async () => {
-      let done = 0;
-      let fixed = 0;
-      const errors: string[] = [];
-      for (const row of rows) {
-        if (this.active?.cancel) break;
-        const abs = path.join(info.rootPath, row.relative_path);
-        const r = await repairInPlace(abs);
-        if (r.ok) fixed += 1;
-        else if (r.message) errors.push(`${row.relative_path}: ${r.message}`);
-        done += 1;
-        const t = this.taskSnapshot(
-          taskId,
-          catalogId,
-          profileId,
-          "running",
-          "repairing",
-          done / Math.max(1, rows.length),
-          `Repaired ${fixed} of ${done}`,
-          "repair_scan",
-        );
-        this.emitTask("task.progress", t);
-      }
-      const final = this.taskSnapshot(
-        taskId,
-        catalogId,
-        profileId,
-        this.active?.cancel ? "cancelled" : "done",
-        "finished",
-        1,
-        JSON.stringify({ fixed, total: rows.length, errors: errors.slice(0, 20) }),
-        "repair_scan",
-      );
-      this.emitTask("task.finished", final);
-      if (this.active?.taskId === taskId) this.active = null;
-    })();
-    return task;
-  }
-
   startStraightenJob(
     catalogId: string,
     profileId: string,
@@ -3783,14 +4563,16 @@ export class CatalogService {
     catalogId: string,
     fileId: string,
     variant: "original" | "thumb" | "preview" | "edited",
-  ): Promise<{ path: string; contentType: string; videoCodec?: string | null } | null> {
+    profileId?: string,
+    opts?: { preferOriginalBytes?: boolean },
+  ): Promise<{ path: string; contentType: string; videoCodec?: string | null; name?: string } | null> {
     const info = this.catalogInfo(catalogId);
     if (!info || info.offline) return null;
     const db = this.getCatalogDb(catalogId);
     const row = db
       .prepare(
-        `SELECT relative_path, name, kind, has_thumb, is_raw, extension, video_codec
-         FROM file WHERE id = ? AND missing = 0`,
+        `SELECT relative_path, name, kind, has_thumb, is_raw, extension, video_codec, missing
+         FROM file WHERE id = ?`,
       )
       .get(fileId) as
       | {
@@ -3801,17 +4583,48 @@ export class CatalogService {
           is_raw: number;
           extension: string;
           video_codec: string | null;
+          missing: number;
         }
       | undefined;
     if (!row) return null;
+
+    // Recently deleted files stay in the DB with missing=1; allow thumbs (and holding originals).
+    let deletedHolding: string | null = null;
+    if (row.missing) {
+      if (!profileId) return null;
+      const deleted = this.getRecentlyDeletedFile(profileId, catalogId, fileId);
+      if (!deleted) return null;
+      deletedHolding = deleted.holdingPath;
+    }
+
+    if (profileId && this.isSecureVaultCatalog(profileId, catalogId) && !row.missing) {
+      try {
+        const v = variant === "edited" ? "original" : variant;
+        const opened = this.materializeSecureOpen(profileId, fileId, {
+          variant: v,
+          name: row.name,
+          extension: row.extension || path.extname(row.name),
+        });
+        return { ...opened, name: row.name, videoCodec: row.video_codec ?? null };
+      } catch (e) {
+        const code = (e as Error & { code?: string }).code;
+        if (code === "vault_locked") throw e;
+        return null;
+      }
+    }
+
     if (variant === "thumb" || variant === "preview") {
       const thumb = path.join(cacheDir(this.dataDir, catalogId), `${fileId}.jpg`);
-      if (fs.existsSync(thumb)) return { path: thumb, contentType: "image/jpeg" };
+      if (fs.existsSync(thumb)) return { path: thumb, contentType: "image/jpeg", name: row.name };
       if (variant === "thumb") {
         if (row.kind === "photo" && !row.is_raw) {
           const mediaRoot = this.mediaRootForCatalog(catalogId) ?? info.rootPath;
-          const abs = path.join(mediaRoot, row.relative_path);
-          if (fs.existsSync(abs)) {
+          const abs = row.missing
+            ? deletedHolding && fs.existsSync(deletedHolding)
+              ? deletedHolding
+              : null
+            : path.join(mediaRoot, row.relative_path);
+          if (abs && fs.existsSync(abs)) {
             try {
               await writePhotoThumbnail(abs, row.extension || path.extname(row.name), thumb);
               db.prepare(`UPDATE file SET has_thumb = 1, thumb_failed = 0 WHERE id = ?`).run(fileId);
@@ -3821,13 +4634,24 @@ export class CatalogService {
               db.prepare(`UPDATE file SET thumb_failed = 1 WHERE id = ?`).run(fileId);
               console.error(`[media] on-demand thumb failed ${abs}:`, e);
             }
-          } else {
+          } else if (!row.missing) {
             db.prepare(`UPDATE file SET missing = 1 WHERE id = ?`).run(fileId);
             db.prepare(`INSERT INTO change_log(file_id, hint) VALUES (?, 'missing')`).run(fileId);
           }
         }
         return null;
       }
+    }
+    if (row.missing) {
+      if (deletedHolding && fs.existsSync(deletedHolding)) {
+        return {
+          path: deletedHolding,
+          contentType: guessContentType(row.name),
+          videoCodec: row.video_codec ?? null,
+          name: row.name,
+        };
+      }
+      return null;
     }
     const mediaRoot = this.mediaRootForCatalog(catalogId) ?? info.rootPath;
     const abs = path.join(mediaRoot, row.relative_path);
@@ -3836,17 +4660,25 @@ export class CatalogService {
       db.prepare(`INSERT INTO change_log(file_id, hint) VALUES (?, 'missing')`).run(fileId);
       return null;
     }
-    if (needsImageProxy(row.name) && (variant === "original" || variant === "preview")) {
+    if (
+      !opts?.preferOriginalBytes &&
+      needsImageProxy(row.name) &&
+      (variant === "original" || variant === "preview")
+    ) {
       const heicDir = path.join(this.dataDir, "caches", catalogId, "heic");
       const heicJpeg = path.join(heicDir, `${fileId}.jpg`);
-      if (fs.existsSync(heicJpeg)) return { path: heicJpeg, contentType: "image/jpeg" };
+      if (fs.existsSync(heicJpeg)) {
+        return { path: heicJpeg, contentType: "image/jpeg", name: row.name };
+      }
       // Prefer an existing thumb over a synchronous full-res HEIC decode (can crash under load).
       const thumb = path.join(cacheDir(this.dataDir, catalogId), `${fileId}.jpg`);
-      if (fs.existsSync(thumb)) return { path: thumb, contentType: "image/jpeg" };
+      if (fs.existsSync(thumb)) {
+        return { path: thumb, contentType: "image/jpeg", name: row.name };
+      }
       try {
         fs.mkdirSync(heicDir, { recursive: true });
         await writeDisplayJpeg(abs, row.extension || path.extname(row.name), heicJpeg);
-        return { path: heicJpeg, contentType: "image/jpeg" };
+        return { path: heicJpeg, contentType: "image/jpeg", name: row.name };
       } catch (e) {
         console.error(`[media] on-demand HEIC proxy failed ${abs}:`, e);
       }
@@ -3855,7 +4687,16 @@ export class CatalogService {
       path: abs,
       contentType: guessContentType(row.name),
       videoCodec: row.video_codec ?? null,
+      name: row.name,
     };
+  }
+
+  /** Persist a probed QuickTime/MP4 video codec when serving media. */
+  persistVideoCodec(catalogId: string, fileId: string, videoCodec: string): void {
+    const db = this.getCatalogDb(catalogId);
+    db.prepare(
+      `UPDATE file SET video_codec = COALESCE(video_codec, ?) WHERE id = ? AND missing = 0`,
+    ).run(videoCodec, fileId);
   }
 
   relink(catalogId: string, newPath: string): { sample: string[] } {

@@ -47,8 +47,11 @@ export {
   getPhoneContact,
   getPhoneNote,
   getPhoneCalendarEvent,
+  getPhoneMail,
+  getPhoneCall,
   resolveIosDb,
   resolveMessageOrigin,
+  resolveVoicemailAudioPath,
   type MessageOrigin,
   type PhoneListItem,
   type PhoneMessage,
@@ -60,7 +63,23 @@ export {
   type PhoneContactMediaItem,
   type PhoneNoteDetail,
   type PhoneCalendarDetail,
+  type PhoneMailDetail,
+  type PhoneCallDetail,
 } from "./phoneData.js";
+export {
+  APP_REGISTRY,
+  detectRegisteredApps,
+  listRegisteredAppChats,
+  listRegisteredAppMessages,
+  isAppNamespacedChatId,
+  type AppMessengerId,
+} from "./appMessaging.js";
+export {
+  detectWhatsAppCryptFiles,
+  resolveWhatsAppMsgstore,
+  decryptWhatsAppCrypt,
+} from "./whatsappCrypt.js";
+export { exportPhoneBackupForensic } from "./phoneExport.js";
 export {
   decodeAppleNoteData,
   appleNoteToHtml,

@@ -5,7 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import { materializeBackupForScan } from "./materialize.js";
 
-test("takeout and icloud_stub skip library media", async () => {
+test("takeout indexes media; icloud_stub still skips library media", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mm-mat-"));
   try {
     fs.mkdirSync(path.join(dir, "Takeout"));
@@ -15,7 +15,9 @@ test("takeout and icloud_stub skip library media", async () => {
       dataDir: dir,
       catalogId: "c1",
     });
-    assert.equal(takeout.skipLibraryMedia, true);
+    // Forensic: Takeout Photos/Drive media should enter the library.
+    assert.equal(takeout.skipLibraryMedia, false);
+    assert.equal(typeof takeout.classify, "function");
 
     fs.writeFileSync(path.join(dir, "Status.plist"), "x");
     fs.mkdirSync(path.join(dir, "Mobile Documents"));

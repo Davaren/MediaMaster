@@ -83,8 +83,12 @@ export function FaceAssignDialog({
     }
   }, [initialTopMatches, matchesPrefetchLoading]);
 
+  // Parents often pass `faceIds={[id]}` — stabilize so we don't refetch on every render.
+  const faceIdsKey = faceIds.join("\0");
+  const primaryFaceId = faceIds.length === 1 ? faceIds[0]! : undefined;
+
   useEffect(() => {
-    if (currentPersonId || faceIds.length !== 1) {
+    if (currentPersonId || !primaryFaceId) {
       setTopMatches([]);
       setMatchesLoading(false);
       return;
@@ -99,7 +103,7 @@ export function FaceAssignDialog({
     let cancelled = false;
     setMatchesLoading(true);
     void clientApi
-      .faceMatchSuggestions(faceIds[0]!)
+      .faceMatchSuggestions(primaryFaceId)
       .then((res) => {
         if (!cancelled) {
           setTopMatches(res.matches);
@@ -115,7 +119,14 @@ export function FaceAssignDialog({
     return () => {
       cancelled = true;
     };
-  }, [currentPersonId, faceIds, initialTopMatches, matchesPrefetchLoading, suggestedPersonIdProp]);
+  }, [
+    currentPersonId,
+    faceIdsKey,
+    primaryFaceId,
+    initialTopMatches,
+    matchesPrefetchLoading,
+    suggestedPersonIdProp,
+  ]);
 
   const currentPerson = currentPersonId
     ? peopleList.find((p) => p.id === currentPersonId)

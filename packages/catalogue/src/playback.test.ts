@@ -8,6 +8,55 @@ import test from "node:test";
 import { extractFfmpegFrame, ffmpegBinaryPath } from "./ffmpeg.js";
 import { openPlayableVideo } from "./playback.js";
 
+test("mov remux proxy is a browser MP4", { timeout: 60_000 }, async (t) => {
+  const ffmpegPath = ffmpegBinaryPath();
+  if (!ffmpegPath) {
+    t.skip("ffmpeg binary missing");
+    return;
+  }
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "mm-mov-"));
+  const data = fs.mkdtempSync(path.join(os.tmpdir(), "mm-mov-data-"));
+  const src = path.join(root, "clip.mov");
+  await run(ffmpegPath, [
+    "-y",
+    "-f",
+    "lavfi",
+    "-i",
+    "color=c=green:s=160x120:d=1",
+    "-f",
+    "lavfi",
+    "-i",
+    "sine=frequency=440:duration=1",
+    "-c:v",
+    "libx264",
+    "-pix_fmt",
+    "yuv420p",
+    "-c:a",
+    "aac",
+    "-shortest",
+    src,
+  ]);
+
+  const opened = openPlayableVideo({
+    dataDir: data,
+    catalogId: "cat1",
+    fileId: "mov1",
+    sourcePath: src,
+    mode: "remux",
+  });
+  assert.equal(opened.kind, "pending");
+  const dest = await opened.done;
+  assert.equal(fs.readFileSync(dest).subarray(4, 8).toString("ascii"), "ftyp");
+  const cached = openPlayableVideo({
+    dataDir: data,
+    catalogId: "cat1",
+    fileId: "mov1",
+    sourcePath: src,
+    mode: "remux",
+  });
+  assert.equal(cached.kind, "file");
+});
+
 test("avi playback proxy is an H.264 MP4", { timeout: 60_000 }, async (t) => {
   const ffmpegPath = ffmpegBinaryPath();
   if (!ffmpegPath) {

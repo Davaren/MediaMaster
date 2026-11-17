@@ -168,6 +168,16 @@ export function migrateOverlayDb(db: CatalogDb): void {
       payload_json TEXT NOT NULL,
       updated_at INTEGER NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS secure_vault (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      catalog_id TEXT NOT NULL,
+      salt BLOB NOT NULL,
+      wrapped_dek TEXT NOT NULL,
+      kdf_n INTEGER NOT NULL,
+      kdf_r INTEGER NOT NULL,
+      kdf_p INTEGER NOT NULL,
+      created_at INTEGER NOT NULL
+    );
     CREATE INDEX IF NOT EXISTS idx_face_assignment_person ON face_assignment(person_id);
     CREATE INDEX IF NOT EXISTS idx_face_assignment_status ON face_assignment(status);
     CREATE TABLE IF NOT EXISTS person_file_tag (

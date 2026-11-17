@@ -50,7 +50,9 @@ type SharpChain = {
     withoutEnlargement: boolean;
   }) => SharpChain;
   jpeg: (opts: { quality: number }) => SharpChain;
-  toBuffer: () => Promise<Buffer>;
+  toBuffer: (
+    opts?: { resolveWithObject?: boolean },
+  ) => Promise<Buffer | { data: Buffer; info: { width: number; height: number } }>;
 };
 type SharpJpeg = (input: string, opts?: { failOn?: string }) => SharpChain;
 
@@ -68,11 +70,36 @@ export async function imageToJpegDataUri(absPath: string, maxEdge = 1024): Promi
   const sharp = await loadSharp();
   if (!sharp) return null;
   try {
-    const buf = await sharp(absPath, { failOn: "none" })
+    const result = await sharp(absPath, { failOn: "none" })
       .resize({ width: maxEdge, height: maxEdge, fit: "inside", withoutEnlargement: true })
       .jpeg({ quality: 85 })
       .toBuffer();
+    const buf = Buffer.isBuffer(result) ? result : (result as { data: Buffer }).data;
     return `data:image/jpeg;base64,${buf.toString("base64")}`;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resize to a JPEG and return the raw base64 plus the output dimensions.
+ * Dimensions are needed to normalize providers that report pixel coordinates
+ * (Azure Face) relative to the sent image.
+ */
+export async function imageToJpegBase64Meta(
+  absPath: string,
+  maxEdge = 1536,
+): Promise<{ base64: string; width: number; height: number } | null> {
+  if (!absPath || !fs.existsSync(absPath)) return null;
+  const sharp = await loadSharp();
+  if (!sharp) return null;
+  try {
+    const result = await sharp(absPath, { failOn: "none" })
+      .resize({ width: maxEdge, height: maxEdge, fit: "inside", withoutEnlargement: true })
+      .jpeg({ quality: 88 })
+      .toBuffer({ resolveWithObject: true });
+    const { data, info } = result as { data: Buffer; info: { width: number; height: number } };
+    return { base64: data.toString("base64"), width: info.width || 0, height: info.height || 0 };
   } catch {
     return null;
   }

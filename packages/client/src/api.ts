@@ -24,6 +24,15 @@ import type {
 
 const CLIENT_KIND = "browser";
 
+export class ApiClientError extends Error {
+  code: string;
+  constructor(code: string, message: string) {
+    super(message);
+    this.name = "ApiClientError";
+    this.code = code;
+  }
+}
+
 async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
   const headers = new Headers(init.headers);
   headers.set("X-Client-Kind", CLIENT_KIND);
@@ -31,8 +40,9 @@ async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
   const res = await fetch(path, { ...init, headers, credentials: "include" });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    const msg = (data as { error?: { message?: string } })?.error?.message || res.statusText;
-    throw new Error(msg);
+    const err = (data as { error?: { code?: string; message?: string } })?.error;
+    const msg = err?.message || res.statusText;
+    throw new ApiClientError(err?.code || "invalid", msg);
   }
   return data as T;
 }
@@ -179,6 +189,17 @@ export const clientApi = {
     }),
   mediaUrl: (id: string, variant: "thumb" | "preview" | "original" | "edited" = "thumb") =>
     `/api/media/${id}?variant=${variant}`,
+  mediaDownloadUrl: (id: string, variant: "original" | "edited" = "original") =>
+    `/api/media/${id}?variant=${variant}&download=1`,
+  downloadMedia: (id: string, fileName: string, variant: "original" | "edited" = "original") => {
+    const a = document.createElement("a");
+    a.href = clientApi.mediaDownloadUrl(id, variant);
+    a.download = fileName || "download";
+    a.rel = "noopener";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  },
   getEdit: (id: string) =>
     api<{ document: EditDocument; revision: number; hasEdits: boolean }>(`/api/items/${id}/edit`),
   saveEdit: (id: string, document: EditDocument) =>
@@ -250,11 +271,17 @@ export const clientApi = {
       method: "POST",
       body: JSON.stringify(body),
     }),
-  /** Scan specific photos. Non-photos are ignored. One job per catalog. */
+  /** Scan specific photos/videos. Audio and other kinds are ignored. One job per catalog. */
   analyzeFiles: (files: Array<{ id: string; catalogId: string; kind: string }>) => {
     const byCatalog = new Map<string, string[]>();
     for (const file of files) {
-      if (file.kind !== "photo" || !file.id || !file.catalogId) continue;
+      if (
+        (file.kind !== "photo" && file.kind !== "video") ||
+        !file.id ||
+        !file.catalogId
+      ) {
+        continue;
+      }
       const ids = byCatalog.get(file.catalogId) ?? [];
       ids.push(file.id);
       byCatalog.set(file.catalogId, ids);
@@ -267,7 +294,8 @@ export const clientApi = {
           force: true,
           // Targeted scans must not recluster the whole library (that looks hung).
           skipCluster: true,
-          steps: { faces: true, embeddings: true, tags: true, captions: false },
+          // Captions write only when a vision provider is configured (AI skips otherwise).
+          steps: { faces: true, embeddings: true, tags: true, captions: true },
         }),
       ),
     );
@@ -527,6 +555,19 @@ export const clientApi = {
       method: "POST",
       body: JSON.stringify(body),
     }),
+  updateFaceBox: (body: {
+    faceId: string;
+    x: number;
+    y: number;
+    w: number;
+    h: number;
+    catalogId?: string;
+    locationId?: string;
+  }) =>
+    api<{ ok: boolean }>("/api/faces/update-box", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
   acceptSceneTag: (fileId: string, tag: string) =>
     api<{ ok: boolean }>("/api/tags/accept", {
       method: "POST",
@@ -694,14 +735,46 @@ export const clientApi = {
       calendarName?: string | null;
       fields: Array<{ label: string; value: string }>;
     }>(`/api/locations/${locationId}/phone/calendar/${encodeURIComponent(eventId)}`),
-  phoneAppChats: (locationId: string, app: "whatsapp" | "telegram") =>
-    api<{ items: Array<{ id: string; title: string; subtitle?: string }> }>(
-      `/api/locations/${locationId}/phone/apps/${app}/chats`,
+  phoneAppChats: (locationId: string, app: string, appKey?: string) => {
+    const qs = appKey ? `?appKey=${encodeURIComponent(appKey)}` : "";
+    return api<{ items: Array<{ id: string; title: string; subtitle?: string; dateMs?: number | null }> }>(
+      `/api/locations/${locationId}/phone/apps/${encodeURIComponent(app)}/chats${qs}`,
+    );
+  },
+  phoneAppUnlock: (
+    locationId: string,
+    app: string,
+    body: { key: string; remember?: boolean },
+  ) =>
+    api<{ ok: boolean; reason?: string }>(
+      `/api/locations/${locationId}/phone/apps/${encodeURIComponent(app)}/unlock`,
+      { method: "POST", body: JSON.stringify(body) },
     ),
   phoneAppFiles: (locationId: string, appId: string, subpath?: string) =>
     api<{ items: Array<{ id: string; title: string; subtitle?: string }> }>(
       `/api/locations/${locationId}/phone/apps/${encodeURIComponent(appId)}/files${subpath ? `?path=${encodeURIComponent(subpath)}` : ""}`,
     ),
+  phoneMail: (locationId: string, mailId: string) =>
+    api<{
+      id: string;
+      subject: string;
+      from?: string | null;
+      dateMs?: number | null;
+      bodyText: string;
+      bodyHtml: string;
+    }>(`/api/locations/${locationId}/phone/email/${encodeURIComponent(mailId)}`),
+  phoneVoicemailAudioUrl: (locationId: string, voicemailId: string) =>
+    `/api/locations/${locationId}/phone/voicemail/${encodeURIComponent(voicemailId)}/audio`,
+  phoneCallDetail: (locationId: string, callId: string) =>
+    api<{
+      id: string;
+      title: string;
+      number?: string | null;
+      dateMs?: number | null;
+      durationSec?: number | null;
+      direction?: string | null;
+      fields: Array<{ label: string; value: string }>;
+    }>(`/api/locations/${locationId}/phone/calls/${encodeURIComponent(callId)}`),
   scanDuplicatesFull: (body: {
     locationId: string;
     similar?: boolean;
@@ -739,8 +812,69 @@ export const clientApi = {
   repairScan: (locationId: string) =>
     api<{ task: TaskProgress }>("/api/jobs/repair-scan", {
       method: "POST",
-      body: JSON.stringify({ locationId }),
+      body: JSON.stringify({ locationId, scopeMode: "unhealthy", aiFillGreen: false }),
     }),
+  repairRecover: (body: {
+    locationId: string;
+    fileIds?: string[];
+    scopeMode?: "unhealthy" | "all";
+    aiFillGreen?: boolean;
+    strategies?: string[];
+  }) =>
+    api<{ task: TaskProgress }>("/api/jobs/repair-recover", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  repairApply: (body: {
+    locationId: string;
+    jobId: string;
+    selections: Array<{ fileId: string; strategyId: string }>;
+  }) =>
+    api<{ task: TaskProgress }>("/api/jobs/repair-apply", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  repairManifest: (jobId: string, locationId: string) =>
+    api<{
+      manifest: {
+        jobId: string;
+        catalogId: string;
+        scopeMode: string;
+        aiFillGreen: boolean;
+        recovered: number;
+        failed: number;
+        skipped: number;
+        total: number;
+        files: Array<{
+          fileId: string;
+          status: string;
+          probe: {
+            healthy: boolean;
+            width: number;
+            height: number;
+            fillRatio: number;
+            goodHeight: number;
+            goodWidth: number;
+          };
+          candidates: Array<{
+            strategyId: string;
+            fidelity: string;
+            keptPixelRatio: number;
+            width: number;
+            height: number;
+            fileName: string;
+            previewFileName: string;
+            label: string;
+          }>;
+          errors: string[];
+        }>;
+      };
+    }>(`/api/jobs/repair-recover/${encodeURIComponent(jobId)}/manifest?locationId=${encodeURIComponent(locationId)}`),
+  repairCandidateUrl: (
+    fileId: string,
+    opts: { locationId: string; jobId: string; strategy: string; preview?: boolean },
+  ) =>
+    `/api/items/${encodeURIComponent(fileId)}/repair-candidate?locationId=${encodeURIComponent(opts.locationId)}&jobId=${encodeURIComponent(opts.jobId)}&strategy=${encodeURIComponent(opts.strategy)}&preview=${opts.preview === false ? "0" : "1"}`,
   straightenJob: (body: { locationId: string; degrees: number; fileIds: string[] }) =>
     api<{ task: TaskProgress }>("/api/jobs/straighten", {
       method: "POST",
@@ -884,9 +1018,10 @@ export const clientApi = {
     viewMode?: string;
   }) => api<{ ok: boolean }>("/api/session/restore", { method: "POST", body: JSON.stringify(body) }),
   startUpload: (body: {
-    locationId: string;
+    locationId?: string;
     albumId?: string | null;
     duplicatePolicy?: "skip" | "keep-both";
+    secure?: boolean;
     files: Array<{ name: string; relativePath: string }>;
   }) => api<{ upload: UploadBatch }>("/api/uploads", { method: "POST", body: JSON.stringify(body) }),
   uploadFile: (
@@ -906,5 +1041,30 @@ export const clientApi = {
     api<{ upload: UploadBatch }>(`/api/uploads/${uploadId}/finish`, {
       method: "POST",
       body: "{}",
+    }),
+  secureVaultStatus: () =>
+    api<{ configured: boolean; unlocked: boolean; catalogId: string | null }>(
+      "/api/secure-vault/status",
+      { method: "POST", body: "{}" },
+    ),
+  secureVaultSetup: (passphrase: string) =>
+    api<{ configured: boolean; unlocked: boolean; catalogId: string }>(
+      "/api/secure-vault/setup",
+      { method: "POST", body: JSON.stringify({ passphrase }) },
+    ),
+  secureVaultUnlock: (passphrase: string) =>
+    api<{ unlocked: boolean; catalogId: string }>("/api/secure-vault/unlock", {
+      method: "POST",
+      body: JSON.stringify({ passphrase }),
+    }),
+  secureVaultLock: () =>
+    api<{ locked: boolean }>("/api/secure-vault/lock", {
+      method: "POST",
+      body: "{}",
+    }),
+  secureVaultChangePassphrase: (oldPassphrase: string, newPassphrase: string) =>
+    api<{ ok: boolean }>("/api/secure-vault/change-passphrase", {
+      method: "POST",
+      body: JSON.stringify({ oldPassphrase, newPassphrase }),
     }),
 };

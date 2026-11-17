@@ -10,7 +10,9 @@ export type ApiErrorCode =
   | "conflict"
   | "invalid"
   | "video_preset_unavailable"
-  | "upload_failed";
+  | "upload_failed"
+  | "vault_locked"
+  | "vault_wrong_passphrase";
 
 export type ApiErrorBody = {
   error: {

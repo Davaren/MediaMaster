@@ -146,6 +146,8 @@ export type QueryFilter = {
   nsfwMode?: "exclude" | "only" | "include";
   archived?: boolean | "only";
   recentlyDeleted?: boolean;
+  /** When true, query only the profile secure vault catalog (requires unlock). */
+  secureVault?: boolean;
   hideLiveCompanions?: boolean;
   /** When true, show every stack member. Default collapses to the cover. */
   showStackMembers?: boolean;
@@ -216,6 +218,9 @@ export type RecentlyDeletedItem = {
   trashedAt: number;
   expiresAt: number;
   holdingPath: string | null;
+  kind?: MediaKind;
+  raw?: boolean;
+  hasThumb?: boolean;
 };
 
 export type UploadBatch = {
@@ -225,6 +230,8 @@ export type UploadBatch = {
   catalogId: string;
   albumId: string | null;
   duplicatePolicy: "skip" | "keep-both";
+  /** When true, bytes go to the profile passphrase vault (encrypted). */
+  secure?: boolean;
   state: TaskState;
   files: UploadFileProgress[];
 };

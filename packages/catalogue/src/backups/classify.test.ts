@@ -17,6 +17,21 @@ test("classifyAndroidMediaPath maps messaging and music paths", () => {
   assert.equal(classifyAndroidMediaPath("Media/audio/song.mp3"), "music");
 });
 
+test("classifyAndroidMediaPath maps WhatsApp Telegram vault share paths to messages", () => {
+  assert.equal(classifyAndroidMediaPath("WhatsApp/Media/WhatsApp Images/IMG.jpg"), "messages");
+  assert.equal(classifyAndroidMediaPath("Android/media/com.whatsapp/WhatsApp/Media/x.mp4"), "messages");
+  assert.equal(classifyAndroidMediaPath("Telegram/Telegram Images/photo.jpg"), "messages");
+  assert.equal(classifyAndroidMediaPath("data/com.kii.safe/files/hidden.jpg"), "messages");
+  assert.equal(classifyAndroidMediaPath("SHAREit/download/pic.png"), "messages");
+});
+
+test("classifyIosMediaSource indexes messenger AppDomain media", () => {
+  assert.equal(
+    classifyIosMediaSource("AppDomain-net.whatsapp.WhatsApp", "Documents/Media/photo.jpg"),
+    "messages",
+  );
+});
+
 test("classifyAndroidMediaPath skips cache and thumbnails", () => {
   assert.equal(classifyAndroidMediaPath("DCIM/.thumbnails/x.jpg"), null);
   assert.equal(isSkippedBackupMediaPath("foo/cache/bar.jpg"), true);

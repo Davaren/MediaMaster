@@ -35,9 +35,68 @@ export function isBackupMusicPath(relativePath: string): boolean {
   );
 }
 
+const APP_MEDIA_HINTS = [
+  "whatsapp",
+  "com.whatsapp",
+  "telegram",
+  "org.telegram",
+  "skype",
+  "com.skype",
+  "signal",
+  "org.thoughtcrime.securesms",
+  "messenger",
+  "com.facebook.orca",
+  "instagram",
+  "com.instagram",
+  "viber",
+  "com.viber",
+  "discord",
+  "com.discord",
+  "line",
+  "jp.naver.line",
+  "snapchat",
+  "com.snapchat",
+  "wickr",
+  "threema",
+  "session",
+  "loki.messenger",
+  "element",
+  "vector.app",
+  "wire",
+  "briar",
+  "kakao",
+  "kakaotalk",
+  "tencent",
+  "wechat",
+  "micromsg",
+  "hangouts",
+  "shareit",
+  "xender",
+  "sendanywhere",
+  "dropbox",
+  "onedrive",
+  "skydrive",
+  "mega",
+  "keepsafe",
+  "kii.safe",
+  "vaulty",
+  "photovault",
+  "privatephoto",
+  "hidephoto",
+  "lockmypic",
+  "calculator.vault",
+  "hide.calculator",
+  "hidepictures",
+  "nearbyshare",
+  "bluetooth",
+  "localsend",
+  "secure folder",
+  "parallel",
+];
+
 export function isBackupMessagePath(relativePath: string): boolean {
   const p = normalizeBackupPath(relativePath).toLowerCase();
-  return (
+  if (
     p.includes("library/sms/attachments/") ||
     p.includes("/mms/") ||
     p.includes("/sms/") ||
@@ -47,7 +106,10 @@ export function isBackupMessagePath(relativePath: string): boolean {
     p.includes("com.google.android.apps.messaging") ||
     p.includes("com.samsung.android.messaging") ||
     (p.includes("/attachments/") && (p.includes("sms") || p.includes("mms") || p.includes("message")))
-  );
+  ) {
+    return true;
+  }
+  return APP_MEDIA_HINTS.some((h) => p.includes(h));
 }
 
 /**
@@ -95,6 +157,12 @@ export function classifyIosMediaSource(
     return "camera";
   }
   if (p.includes("library/sms/attachments/") || d.includes("sms")) return "messages";
+  // App-domain messaging / vault media (forensic ingest)
+  if (d.startsWith("appdomain-") || d.startsWith("appdomaingroup-") || d.includes("appdomain")) {
+    if (isBackupMessagePath(relativePath) || isBackupMessagePath(d) || isBackupMessagePath(`${d}/${p}`)) {
+      return "messages";
+    }
+  }
   if (
     p.startsWith("itunes_control/music/") ||
     p.startsWith("musiclibrary/") ||

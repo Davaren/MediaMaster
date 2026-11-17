@@ -5,6 +5,7 @@ import {
   kindFromExtension,
   needsImageProxy,
   needsPlaybackTranscode,
+  prefersPlaybackRemux,
 } from "./mediaKinds.js";
 
 test("non-browser video containers need a playback proxy", () => {
@@ -18,11 +19,21 @@ test("non-browser video containers need a playback proxy", () => {
   assert.equal(needsPlaybackTranscode("clip.mp4"), false);
   assert.equal(needsPlaybackTranscode("clip.m4v"), false);
   assert.equal(needsPlaybackTranscode("clip.webm"), false);
-  assert.equal(needsPlaybackTranscode("clip.mov"), false);
+  assert.equal(needsPlaybackTranscode("clip.mov"), true);
   assert.equal(needsPlaybackTranscode("clip.mov", "hevc"), true);
+  assert.equal(needsPlaybackTranscode("clip.mov", "h264"), true);
+  assert.equal(needsPlaybackTranscode("clip.mov", "other"), true);
   assert.equal(needsPlaybackTranscode("clip.mp4", "hevc"), true);
-  assert.equal(needsPlaybackTranscode("clip.mov", "h264"), false);
+  assert.equal(needsPlaybackTranscode("clip.mp4", "other"), true);
+  assert.equal(needsPlaybackTranscode("clip.mp4", "h264"), false);
   assert.equal(needsPlaybackTranscode("photo.jpg"), false);
+});
+
+test("H.264 QuickTime can use a remux proxy", () => {
+  assert.equal(prefersPlaybackRemux("clip.mov", "h264"), true);
+  assert.equal(prefersPlaybackRemux("clip.mov", "hevc"), false);
+  assert.equal(prefersPlaybackRemux("clip.mp4", "h264"), true);
+  assert.equal(prefersPlaybackRemux("clip.avi", "h264"), false);
 });
 
 test("HEIC stills need a JPEG image proxy", () => {

@@ -290,13 +290,37 @@ function normalizeChatContext(
       ? raw.focusedMediaId.trim()
       : undefined;
 
+  const mentionedTargets = Array.isArray(raw?.mentionedTargets)
+    ? raw!.mentionedTargets
+        .filter(
+          (m): m is NonNullable<AssistantChatContext["mentionedTargets"]>[number] =>
+            Boolean(m && typeof m.label === "string" && (m.kind === "library" || m.kind === "generated")),
+        )
+        .slice(0, 8)
+        .map((m) => ({
+          kind: m.kind,
+          label: m.label.trim(),
+          mediaId: typeof m.mediaId === "string" && m.mediaId.trim() ? m.mediaId.trim() : undefined,
+        }))
+        .filter((m) => m.label)
+    : undefined;
+
+  const mentionFocusedId = [...(mentionedTargets ?? [])]
+    .reverse()
+    .find((m) => m.kind === "library" && m.mediaId)?.mediaId;
+  const resolvedFocusedMediaId = focusedMediaId || mentionFocusedId;
+
   return {
     locationId,
     locationLabel,
     libraries,
     selectedMedia: selectedMedia.length ? selectedMedia : undefined,
-    hasImageTarget: Boolean(raw?.hasImageTarget) || Boolean(focusedMediaId),
-    focusedMediaId,
+    hasImageTarget:
+      Boolean(raw?.hasImageTarget) ||
+      Boolean(resolvedFocusedMediaId) ||
+      Boolean(mentionedTargets?.length),
+    focusedMediaId: resolvedFocusedMediaId,
+    mentionedTargets: mentionedTargets?.length ? mentionedTargets : undefined,
   };
 }
 

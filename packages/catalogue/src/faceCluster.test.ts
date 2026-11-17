@@ -449,6 +449,114 @@ test("ingest stores base64 embedding; assigned faces are not overwritten", () =>
       .listReviewFaces(profileId, "assigned")
       .some((f) => f.id === "face-1" && f.source === "onnx");
     assert.ok(kept);
+
+    // Near-duplicate of the assigned box must not be inserted on re-analyze.
+    const skipped = service.ingestFaceDetections(
+      catalogId,
+      profileId,
+      [
+        {
+          id: "face-dup",
+          fileId: "file-1",
+          x: 0.11,
+          y: 0.11,
+          w: 0.2,
+          h: 0.2,
+          embeddingBase64: b64,
+          source: "onnx",
+        },
+      ],
+      { force: true },
+    );
+    assert.equal(skipped, 0);
+    const dbAfter = openCatalogDb(dir, catalogId);
+    const dup = dbAfter
+      .prepare(`SELECT id FROM face_detection WHERE id = ?`)
+      .get("face-dup") as { id: string } | undefined;
+    assert.equal(dup, undefined);
+    const assignedStill = dbAfter
+      .prepare(`SELECT id FROM face_detection WHERE id = ?`)
+      .get("face-1") as { id: string } | undefined;
+    assert.ok(assignedStill);
+    dbAfter.close();
+  } finally {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+    } catch {
+      /* WAL handles may remain open on Windows */
+    }
+  }
+});
+
+test("ingest skips detections overlapping manual faces", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mm-ingest-manual-"));
+  try {
+    const service = new CatalogService(dir);
+    const root = path.join(dir, "media");
+    fs.mkdirSync(root, { recursive: true });
+    const { catalogId } = findOrCreateCatalog(service.registry, root);
+    const catalogDb = openCatalogDb(dir, catalogId);
+    catalogDb
+      .prepare(
+        `INSERT INTO file(id, relative_path, name, extension, kind, size, mtime, missing)
+         VALUES ('file-1', 'a.jpg', 'a.jpg', '.jpg', 'photo', 1, 0, 0)`,
+      )
+      .run();
+    catalogDb.close();
+
+    const profileId = "profile-manual-overlap";
+    openOverlayDb(dir, profileId).close();
+
+    service.createManualFace(catalogId, profileId, {
+      fileId: "file-1",
+      x: 0.3,
+      y: 0.3,
+      w: 0.25,
+      h: 0.25,
+    });
+
+    const emb = new Float32Array([0.1, 0.2, 0.3, 0.4]);
+    const b64 = Buffer.from(emb.buffer, emb.byteOffset, emb.byteLength).toString("base64");
+    const n = service.ingestFaceDetections(
+      catalogId,
+      profileId,
+      [
+        {
+          id: "face-auto",
+          fileId: "file-1",
+          x: 0.31,
+          y: 0.3,
+          w: 0.24,
+          h: 0.25,
+          embeddingBase64: b64,
+          source: "onnx",
+        },
+        {
+          id: "face-other",
+          fileId: "file-1",
+          x: 0.7,
+          y: 0.7,
+          w: 0.15,
+          h: 0.15,
+          embeddingBase64: b64,
+          source: "onnx",
+        },
+      ],
+      { force: true },
+    );
+    assert.equal(n, 1);
+
+    const db = openCatalogDb(dir, catalogId);
+    const ids = (
+      db.prepare(`SELECT id, origin FROM face_detection WHERE file_id = ?`).all("file-1") as Array<{
+        id: string;
+        origin: string | null;
+      }>
+    ).map((r) => r.id);
+    assert.ok(!ids.includes("face-auto"));
+    assert.ok(ids.includes("face-other"));
+    assert.equal(ids.length, 2);
+    db.close();
   } finally {
     try {
       fs.rmSync(dir, { recursive: true, force: true });

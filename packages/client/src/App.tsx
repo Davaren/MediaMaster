@@ -280,6 +280,7 @@ export function App() {
           <Route path="/browse/albums/:albumId" element={<BrowsePage />} />
           <Route path="/browse/archived" element={<BrowsePage />} />
           <Route path="/browse/recently-deleted" element={<BrowsePage />} />
+          <Route path="/browse/secure" element={<BrowsePage />} />
           <Route path="/tools/:tool" element={<ToolsPage />} />
           <Route path="/people" element={<PeoplePage />} />
           <Route path="/assistant" element={<AssistantPage />} />

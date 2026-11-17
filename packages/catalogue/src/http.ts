@@ -1,8 +1,9 @@
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
-import { apiError, needsPlaybackTranscode } from "@mediamaster/shared";
+import { apiError, needsPlaybackTranscode, prefersPlaybackRemux } from "@mediamaster/shared";
 import { openPlayableVideo } from "./playback.js";
+import { readQuickTimeLiveMeta } from "./quickTimeMeta.js";
 import type { CatalogService } from "./service.js";
 
 function readJson(req: http.IncomingMessage): Promise<unknown> {
@@ -242,14 +243,23 @@ export function createCatalogueServer(
           typeof body.knownRevision === "number" && Number.isFinite(body.knownRevision)
             ? body.knownRevision
             : undefined;
-        const result = service.query(
-          body.catalogIds,
-          body.profileId,
-          (body.filter ?? {}) as never,
-          (body.restriction as never) ?? "block_nsfw",
-          knownRevision,
-        );
-        send(res, 200, result);
+        try {
+          const result = service.query(
+            body.catalogIds,
+            body.profileId,
+            (body.filter ?? {}) as never,
+            (body.restriction as never) ?? "block_nsfw",
+            knownRevision,
+          );
+          send(res, 200, result);
+        } catch (e) {
+          const code = (e as Error & { code?: string }).code;
+          if (code === "vault_locked") {
+            send(res, 403, apiError("vault_locked", e instanceof Error ? e.message : "Vault locked"));
+            return;
+          }
+          throw e;
+        }
         return;
       }
 
@@ -276,37 +286,96 @@ export function createCatalogueServer(
         const catalogId = url.searchParams.get("catalogId") || "";
         const profileId = url.searchParams.get("profileId") || "";
         const restriction = (url.searchParams.get("restriction") || "block_nsfw") as never;
+        const download =
+          url.searchParams.get("download") === "1" || url.searchParams.get("download") === "true";
         const variant = (url.searchParams.get("variant") || "original") as
           | "original"
           | "thumb"
           | "preview"
           | "edited";
+        let downloadName: string | undefined;
         if (profileId && catalogId && fileId) {
           const allowed = service.getFile(catalogId, profileId, fileId, restriction);
-          if (!allowed) {
+          const deleted =
+            !allowed ? service.getRecentlyDeletedFile(profileId, catalogId, fileId) : null;
+          if (!allowed && !deleted) {
             send(res, 404, apiError("not_found", "Media not found"));
             return;
           }
+          downloadName = allowed?.name ?? deleted?.name;
         }
-        let media =
-          variant === "edited" && profileId
-            ? await service.resolveEditedMedia(catalogId, profileId, fileId)
-            : await service.resolveMediaPath(
-                catalogId,
-                fileId,
-                variant === "edited" ? "original" : variant,
-              );
-        if (!media && variant === "edited") {
-          media = await service.resolveMediaPath(catalogId, fileId, "original");
+        let media: {
+          path: string;
+          contentType: string;
+          videoCodec?: string | null;
+          name?: string;
+        } | null = null;
+        try {
+          media =
+            variant === "edited" && profileId
+              ? await service.resolveEditedMedia(catalogId, profileId, fileId)
+              : await service.resolveMediaPath(
+                  catalogId,
+                  fileId,
+                  variant === "edited" ? "original" : variant,
+                  profileId || undefined,
+                  download ? { preferOriginalBytes: true } : undefined,
+                );
+          if (!media && variant === "edited") {
+            media = await service.resolveMediaPath(
+              catalogId,
+              fileId,
+              "original",
+              profileId || undefined,
+              download ? { preferOriginalBytes: true } : undefined,
+            );
+          }
+        } catch (e) {
+          const code = (e as Error & { code?: string }).code;
+          if (code === "vault_locked") {
+            send(res, 403, apiError("vault_locked", e instanceof Error ? e.message : "Vault locked"));
+            return;
+          }
+          throw e;
         }
         if (!media) {
           send(res, 404, apiError("not_found", "Media not found"));
           return;
         }
+        if (!downloadName) downloadName = media.name || path.basename(media.path);
+        if (download && variant === "edited") {
+          const stem = path.basename(downloadName, path.extname(downloadName)) || "edited";
+          downloadName = `${stem}-edited.jpg`;
+        }
+        const disposition = download
+          ? {
+              "Content-Disposition": `attachment; filename="${downloadName.replace(/["\\\r\n]/g, "_")}"`,
+            }
+          : {};
         let cacheControl: string | undefined;
-        const videoCodec =
+        let videoCodec =
           media && "videoCodec" in media ? (media.videoCodec as string | null | undefined) : null;
         if (
+          !download &&
+          (variant === "original" || variant === "edited") &&
+          videoCodec == null &&
+          /\.(mov|mp4|m4v)$/i.test(media.path)
+        ) {
+          try {
+            const probed = readQuickTimeLiveMeta(media.path);
+            if (probed.videoCodec) {
+              videoCodec = probed.videoCodec;
+              service.persistVideoCodec(catalogId, fileId, probed.videoCodec);
+            }
+          } catch (err) {
+            console.warn(
+              "[playback] codec probe failed:",
+              err instanceof Error ? err.message : err,
+            );
+          }
+        }
+        if (
+          !download &&
           (variant === "original" || variant === "edited") &&
           needsPlaybackTranscode(media.path, videoCodec)
         ) {
@@ -317,13 +386,16 @@ export function createCatalogueServer(
           };
           req.on("close", onClose);
           try {
-            const opened = openPlayableVideo({
+            const preferRemux = prefersPlaybackRemux(media.path, videoCodec);
+            let opened = openPlayableVideo({
               dataDir: service.dataDir,
               catalogId,
               fileId,
               sourcePath: media.path,
+              mode: preferRemux ? "remux" : "transcode",
             });
             if (opened.kind === "stream") {
+              const stream = opened.stream;
               req.off("close", onClose);
               res.writeHead(200, {
                 "Content-Type": "video/mp4",
@@ -335,17 +407,57 @@ export function createCatalogueServer(
                   err instanceof Error ? err.message : err,
                 );
               });
-              opened.stream.on("error", () => {
+              stream.on("error", () => {
                 if (!res.writableEnded) res.destroy();
               });
               res.on("close", () => {
-                opened.stream.unpipe(res);
-                if (!opened.stream.destroyed) opened.stream.destroy();
+                stream.unpipe(res);
+                if (!stream.destroyed) stream.destroy();
               });
-              opened.stream.pipe(res);
+              stream.pipe(res);
               return;
             }
-            const filePath = opened.kind === "file" ? opened.path : await opened.done;
+            let filePath: string;
+            try {
+              filePath = opened.kind === "file" ? opened.path : await opened.done;
+            } catch (err) {
+              if (!preferRemux) throw err;
+              console.warn(
+                "[playback] remux failed, falling back to transcode:",
+                err instanceof Error ? err.message : err,
+              );
+              opened = openPlayableVideo({
+                dataDir: service.dataDir,
+                catalogId,
+                fileId,
+                sourcePath: media.path,
+                mode: "transcode",
+              });
+              if (opened.kind === "stream") {
+                const stream = opened.stream;
+                req.off("close", onClose);
+                res.writeHead(200, {
+                  "Content-Type": "video/mp4",
+                  "Cache-Control": "no-store",
+                });
+                opened.done.catch((streamErr: unknown) => {
+                  console.error(
+                    "[playback] transcode failed:",
+                    streamErr instanceof Error ? streamErr.message : streamErr,
+                  );
+                });
+                stream.on("error", () => {
+                  if (!res.writableEnded) res.destroy();
+                });
+                res.on("close", () => {
+                  stream.unpipe(res);
+                  if (!stream.destroyed) stream.destroy();
+                });
+                stream.pipe(res);
+                return;
+              }
+              filePath = opened.kind === "file" ? opened.path : await opened.done;
+            }
             req.off("close", onClose);
             if (closed || res.writableEnded) return;
             media = { path: filePath, contentType: "video/mp4" };
@@ -369,6 +481,7 @@ export function createCatalogueServer(
               "Content-Length": end - start + 1,
               "Content-Type": media.contentType,
               ...(cacheControl ? { "Cache-Control": cacheControl } : {}),
+              ...disposition,
             });
             fs.createReadStream(media.path, { start, end }).pipe(res);
             return;
@@ -379,6 +492,7 @@ export function createCatalogueServer(
           "Content-Length": st.size,
           "Accept-Ranges": "bytes",
           ...(cacheControl ? { "Cache-Control": cacheControl } : {}),
+          ...disposition,
         });
         fs.createReadStream(media.path).pipe(res);
         return;
@@ -753,6 +867,98 @@ export function createCatalogueServer(
         return;
       }
 
+      // Secure vault
+      if (req.method === "POST" && pathname === "/secure-vault/status") {
+        const body = (await readJson(req)) as { profileId?: string };
+        if (!body.profileId) {
+          send(res, 400, apiError("invalid", "profileId required"));
+          return;
+        }
+        send(res, 200, service.secureVaultStatus(body.profileId));
+        return;
+      }
+      if (req.method === "POST" && pathname === "/secure-vault/setup") {
+        const body = (await readJson(req)) as { profileId?: string; passphrase?: string };
+        if (!body.profileId || !body.passphrase) {
+          send(res, 400, apiError("invalid", "profileId and passphrase required"));
+          return;
+        }
+        try {
+          send(res, 200, await service.setupSecureVault(body.profileId, body.passphrase));
+        } catch (e) {
+          const code = (e as Error & { code?: string }).code;
+          send(
+            res,
+            code === "conflict" ? 409 : 400,
+            apiError(code === "conflict" ? "conflict" : "invalid", e instanceof Error ? e.message : "setup failed"),
+          );
+        }
+        return;
+      }
+      if (req.method === "POST" && pathname === "/secure-vault/unlock") {
+        const body = (await readJson(req)) as { profileId?: string; passphrase?: string };
+        if (!body.profileId || !body.passphrase) {
+          send(res, 400, apiError("invalid", "profileId and passphrase required"));
+          return;
+        }
+        try {
+          send(res, 200, await service.unlockSecureVault(body.profileId, body.passphrase));
+        } catch (e) {
+          const code = (e as Error & { code?: string }).code;
+          send(
+            res,
+            code === "not_found" ? 404 : 403,
+            apiError(
+              code === "vault_wrong_passphrase" ? "vault_wrong_passphrase" : code === "not_found" ? "not_found" : "forbidden",
+              e instanceof Error ? e.message : "unlock failed",
+            ),
+          );
+        }
+        return;
+      }
+      if (req.method === "POST" && pathname === "/secure-vault/lock") {
+        const body = (await readJson(req)) as { profileId?: string };
+        if (!body.profileId) {
+          send(res, 400, apiError("invalid", "profileId required"));
+          return;
+        }
+        send(res, 200, service.lockSecureVault(body.profileId));
+        return;
+      }
+      if (req.method === "POST" && pathname === "/secure-vault/change-passphrase") {
+        const body = (await readJson(req)) as {
+          profileId?: string;
+          oldPassphrase?: string;
+          newPassphrase?: string;
+        };
+        if (!body.profileId || !body.oldPassphrase || !body.newPassphrase) {
+          send(res, 400, apiError("invalid", "profileId, oldPassphrase, newPassphrase required"));
+          return;
+        }
+        try {
+          send(
+            res,
+            200,
+            await service.changeSecureVaultPassphrase(
+              body.profileId,
+              body.oldPassphrase,
+              body.newPassphrase,
+            ),
+          );
+        } catch (e) {
+          const code = (e as Error & { code?: string }).code;
+          send(
+            res,
+            code === "not_found" ? 404 : 403,
+            apiError(
+              code === "vault_wrong_passphrase" ? "vault_wrong_passphrase" : code === "not_found" ? "not_found" : "forbidden",
+              e instanceof Error ? e.message : "change failed",
+            ),
+          );
+        }
+        return;
+      }
+
       // Upload
       if (req.method === "POST" && pathname === "/uploads/start") {
         const body = (await readJson(req)) as {
@@ -762,10 +968,15 @@ export function createCatalogueServer(
           catalogId?: string;
           albumId?: string | null;
           duplicatePolicy?: "skip" | "keep-both";
+          secure?: boolean;
           files?: Array<{ name: string; relativePath: string }>;
         };
         if (!body.id || !body.profileId || !body.catalogId || !body.files) {
           send(res, 400, apiError("invalid", "upload fields required"));
+          return;
+        }
+        if (body.secure && !service.secureVaultStatus(body.profileId).unlocked) {
+          send(res, 403, apiError("vault_locked", "Vault is locked"));
           return;
         }
         const batch = service.startUpload({
@@ -775,6 +986,7 @@ export function createCatalogueServer(
           catalogId: body.catalogId,
           albumId: body.albumId ?? null,
           duplicatePolicy: body.duplicatePolicy || "skip",
+          secure: !!body.secure,
           files: body.files.map((f) => ({
             name: f.name,
             relativePath: f.relativePath,
@@ -926,12 +1138,109 @@ export function createCatalogueServer(
       }
 
       if (req.method === "POST" && pathname === "/jobs/repair-scan") {
-        const body = (await readJson(req)) as { catalogId?: string; profileId?: string };
+        const body = (await readJson(req)) as {
+          catalogId?: string;
+          profileId?: string;
+          fileIds?: string[];
+          scopeMode?: "unhealthy" | "all";
+          aiFillGreen?: boolean;
+          strategies?: string[];
+        };
         if (!body.catalogId || !body.profileId) {
           send(res, 400, apiError("invalid", "catalogId and profileId required"));
           return;
         }
-        send(res, 200, { task: service.startRepairScan(body.catalogId, body.profileId) });
+        send(res, 200, {
+          task: service.startRepairRecover(body.catalogId, body.profileId, {
+            fileIds: body.fileIds,
+            scopeMode: body.scopeMode,
+            aiFillGreen: body.aiFillGreen,
+            strategies: body.strategies as import("./repairRecovery.js").RepairStrategyId[] | undefined,
+          }),
+        });
+        return;
+      }
+      if (req.method === "POST" && pathname === "/jobs/repair-recover") {
+        const body = (await readJson(req)) as {
+          catalogId?: string;
+          profileId?: string;
+          fileIds?: string[];
+          scopeMode?: "unhealthy" | "all";
+          aiFillGreen?: boolean;
+          strategies?: string[];
+        };
+        if (!body.catalogId || !body.profileId) {
+          send(res, 400, apiError("invalid", "catalogId and profileId required"));
+          return;
+        }
+        send(res, 200, {
+          task: service.startRepairRecover(body.catalogId, body.profileId, {
+            fileIds: body.fileIds,
+            scopeMode: body.scopeMode,
+            aiFillGreen: body.aiFillGreen,
+            strategies: body.strategies as import("./repairRecovery.js").RepairStrategyId[] | undefined,
+          }),
+        });
+        return;
+      }
+      if (req.method === "POST" && pathname === "/jobs/repair-apply") {
+        const body = (await readJson(req)) as {
+          catalogId?: string;
+          profileId?: string;
+          jobId?: string;
+          selections?: Array<{ fileId: string; strategyId: string }>;
+        };
+        if (!body.catalogId || !body.profileId || !body.jobId || !body.selections?.length) {
+          send(res, 400, apiError("invalid", "catalogId, profileId, jobId, selections required"));
+          return;
+        }
+        send(res, 200, {
+          task: service.startRepairApply(body.catalogId, body.profileId, body.jobId, body.selections),
+        });
+        return;
+      }
+      if (req.method === "GET" && pathname.match(/^\/jobs\/repair-recover\/[^/]+\/manifest$/)) {
+        const jobId = pathname.split("/")[3];
+        const catalogId = url.searchParams.get("catalogId") || "";
+        if (!catalogId || !jobId) {
+          send(res, 400, apiError("invalid", "catalogId and jobId required"));
+          return;
+        }
+        const manifest = service.getRepairManifest(catalogId, jobId);
+        if (!manifest) {
+          send(res, 404, apiError("not_found", "manifest not found"));
+          return;
+        }
+        send(res, 200, { manifest });
+        return;
+      }
+      if (
+        req.method === "GET" &&
+        pathname.match(/^\/items\/[^/]+\/repair-candidate$/)
+      ) {
+        const fileId = pathname.split("/")[2];
+        const catalogId = url.searchParams.get("catalogId") || "";
+        const jobId = url.searchParams.get("jobId") || "";
+        const strategy = url.searchParams.get("strategy") || "";
+        const preview = url.searchParams.get("preview") === "1";
+        if (!catalogId || !jobId || !strategy) {
+          send(res, 400, apiError("invalid", "catalogId, jobId, strategy required"));
+          return;
+        }
+        const abs = service.resolveRepairCandidatePath(catalogId, jobId, fileId, strategy, preview);
+        if (!abs) {
+          send(res, 404, apiError("not_found", "candidate not found"));
+          return;
+        }
+        const data = fs.readFileSync(abs);
+        const ext = abs.toLowerCase();
+        const type = ext.endsWith(".png")
+          ? "image/png"
+          : ext.endsWith(".webp")
+            ? "image/webp"
+            : "image/jpeg";
+        res.writeHead(200, { "Content-Type": type, "Cache-Control": "no-store" });
+        res.end(data);
         return;
       }
 
@@ -1055,11 +1364,23 @@ export function createCatalogueServer(
           return;
         }
         const paths: Record<string, string | null> = {};
+        const media: Record<
+          string,
+          { path: string | null; kind: string; duration: number | null; name?: string | null }
+        > = {};
         for (const fileId of body.fileIds) {
-          const media = await service.resolveMediaPath(body.catalogId, fileId, "original");
-          paths[fileId] = media?.path ?? null;
+          const resolved = await service.resolveMediaPath(body.catalogId, fileId, "original");
+          const meta = service.getFileAnalyzeMeta(body.catalogId, fileId);
+          const pathVal = resolved?.path ?? null;
+          paths[fileId] = pathVal;
+          media[fileId] = {
+            path: pathVal,
+            kind: meta?.kind ?? "photo",
+            duration: meta?.duration ?? null,
+            name: meta?.name ?? resolved?.name ?? null,
+          };
         }
-        send(res, 200, { paths });
+        send(res, 200, { paths, media });
         return;
       }
 
@@ -1067,13 +1388,17 @@ export function createCatalogueServer(
         const body = (await readJson(req)) as {
           catalogId?: string;
           force?: boolean;
+          includeVideos?: boolean;
         };
         if (!body.catalogId) {
           send(res, 400, apiError("invalid", "catalogId required"));
           return;
         }
         send(res, 200, {
-          fileIds: service.listPhotoIdsForScan(body.catalogId, { force: !!body.force }),
+          fileIds: service.listPhotoIdsForScan(body.catalogId, {
+            force: !!body.force,
+            includeVideos: !!body.includeVideos,
+          }),
         });
         return;
       }
@@ -1243,7 +1568,7 @@ export function createCatalogueServer(
           return;
         }
         try {
-          service.deleteManualFace(body.catalogId, body.profileId, body.faceId);
+          service.deleteFace(body.catalogId, body.profileId, body.faceId);
           send(res, 200, { ok: true });
         } catch (e) {
           const errCode = (e as { code?: string }).code;
@@ -1251,6 +1576,48 @@ export function createCatalogueServer(
             res,
             errCode === "not_found" ? 404 : 400,
             apiError(errCode === "not_found" ? "not_found" : "invalid", e instanceof Error ? e.message : "delete failed"),
+          );
+        }
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/faces/update-box") {
+        const body = (await readJson(req)) as {
+          catalogId?: string;
+          faceId?: string;
+          x?: number;
+          y?: number;
+          w?: number;
+          h?: number;
+        };
+        if (
+          !body.catalogId ||
+          !body.faceId ||
+          body.x == null ||
+          body.y == null ||
+          body.w == null ||
+          body.h == null
+        ) {
+          send(res, 400, apiError("invalid", "catalogId, faceId, and box required"));
+          return;
+        }
+        try {
+          service.updateFaceBox(body.catalogId, body.faceId, {
+            x: body.x,
+            y: body.y,
+            w: body.w,
+            h: body.h,
+          });
+          send(res, 200, { ok: true });
+        } catch (e) {
+          const errCode = (e as { code?: string }).code;
+          send(
+            res,
+            errCode === "not_found" ? 404 : 400,
+            apiError(
+              errCode === "not_found" ? "not_found" : "invalid",
+              e instanceof Error ? e.message : "update failed",
+            ),
           );
         }
         return;
@@ -1583,6 +1950,94 @@ export function createCatalogueServer(
         return;
       }
 
+      if (req.method === "GET" && pathname.match(/^\/catalogs\/[^/]+\/phone\/email\/[^/]+$/)) {
+        const parts = pathname.split("/");
+        const catalogId = parts[2];
+        const mailId = pathSegment(parts[5]);
+        try {
+          send(
+            res,
+            200,
+            service.phoneMailDetail(catalogId, mailId, {
+              profileId: url.searchParams.get("profileId") || undefined,
+              locationId: url.searchParams.get("locationId") || undefined,
+            }),
+          );
+        } catch (e) {
+          const code = (e as Error & { code?: string }).code;
+          send(
+            res,
+            code === "not_found" ? 404 : 400,
+            apiError(
+              code === "not_found" ? "not_found" : "invalid",
+              e instanceof Error ? e.message : "mail detail failed",
+            ),
+          );
+        }
+        return;
+      }
+
+      if (req.method === "GET" && pathname.match(/^\/catalogs\/[^/]+\/phone\/calls\/[^/]+$/)) {
+        const parts = pathname.split("/");
+        const catalogId = parts[2];
+        const callId = pathSegment(parts[5]);
+        try {
+          send(
+            res,
+            200,
+            service.phoneCallDetail(catalogId, callId, {
+              profileId: url.searchParams.get("profileId") || undefined,
+              locationId: url.searchParams.get("locationId") || undefined,
+            }),
+          );
+        } catch (e) {
+          const code = (e as Error & { code?: string }).code;
+          send(
+            res,
+            code === "not_found" ? 404 : 400,
+            apiError(
+              code === "not_found" ? "not_found" : "invalid",
+              e instanceof Error ? e.message : "call detail failed",
+            ),
+          );
+        }
+        return;
+      }
+
+      if (
+        req.method === "GET" &&
+        pathname.match(/^\/catalogs\/[^/]+\/phone\/voicemail\/[^/]+\/audio$/)
+      ) {
+        const parts = pathname.split("/");
+        const catalogId = parts[2];
+        const voicemailId = pathSegment(parts[5]);
+        const abs = service.phoneVoicemailAudioPath(catalogId, voicemailId, {
+          profileId: url.searchParams.get("profileId") || undefined,
+          locationId: url.searchParams.get("locationId") || undefined,
+        });
+        if (!abs) {
+          send(res, 404, apiError("not_found", "Voicemail audio not found"));
+          return;
+        }
+        const st = fs.statSync(abs);
+        const ext = path.extname(abs).toLowerCase();
+        const ctype =
+          ext === ".wav"
+            ? "audio/wav"
+            : ext === ".m4a"
+              ? "audio/mp4"
+              : ext === ".caf"
+                ? "audio/x-caf"
+                : "audio/amr";
+        res.writeHead(200, {
+          "Content-Type": ctype,
+          "Content-Length": st.size,
+          "Content-Disposition": `inline; filename="${path.basename(abs)}"`,
+        });
+        fs.createReadStream(abs).pipe(res);
+        return;
+      }
+
       if (req.method === "GET" && pathname.match(/^\/catalogs\/[^/]+\/phone\/[^/]+$/)) {
         const parts = pathname.split("/");
         const catalogId = parts[2];
@@ -1702,12 +2157,13 @@ export function createCatalogueServer(
       if (req.method === "GET" && pathname.match(/^\/catalogs\/[^/]+\/phone\/apps\/[^/]+\/chats$/)) {
         const parts = pathname.split("/");
         const catalogId = parts[2];
-        const app = parts[5] as "whatsapp" | "telegram";
+        const app = decodeURIComponent(parts[5] || "");
         try {
           send(res, 200, {
             items: service.phoneAppChats(catalogId, app, {
               profileId: url.searchParams.get("profileId") || undefined,
               locationId: url.searchParams.get("locationId") || undefined,
+              appKey: url.searchParams.get("appKey") || undefined,
             }),
           });
         } catch (e) {
@@ -1716,6 +2172,42 @@ export function createCatalogueServer(
             res,
             code === "not_found" ? 404 : 400,
             apiError(code === "not_found" ? "not_found" : "invalid", e instanceof Error ? e.message : "app chats failed"),
+          );
+        }
+        return;
+      }
+
+      if (req.method === "POST" && pathname.match(/^\/catalogs\/[^/]+\/phone\/apps\/[^/]+\/unlock$/)) {
+        const parts = pathname.split("/");
+        const catalogId = parts[2];
+        const app = decodeURIComponent(parts[5] || "");
+        try {
+          const body = (await readJson(req)) as {
+            key?: string;
+            profileId?: string;
+            locationId?: string;
+            remember?: boolean;
+          };
+          if (!body.key) {
+            send(res, 400, apiError("invalid", "key required"));
+            return;
+          }
+          send(
+            res,
+            200,
+            service.phoneUnlockApp(catalogId, app, {
+              key: body.key,
+              profileId: body.profileId,
+              locationId: body.locationId,
+              remember: body.remember,
+            }),
+          );
+        } catch (e) {
+          const code = (e as Error & { code?: string }).code;
+          send(
+            res,
+            code === "not_found" ? 404 : 400,
+            apiError(code === "not_found" ? "not_found" : "invalid", e instanceof Error ? e.message : "app unlock failed"),
           );
         }
         return;
@@ -1757,6 +2249,36 @@ export function createCatalogueServer(
           "Content-Disposition": `attachment; filename="${path.basename(abs)}"`,
         });
         fs.createReadStream(abs).pipe(res);
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/export/phone-forensic") {
+        const body = (await readJson(req)) as {
+          catalogId?: string;
+          outDir?: string;
+          profileId?: string;
+          locationId?: string;
+        };
+        try {
+          send(
+            res,
+            200,
+            service.exportPhoneForensic(body.catalogId!, body.outDir!, {
+              profileId: body.profileId,
+              locationId: body.locationId,
+            }),
+          );
+        } catch (e) {
+          const code = (e as Error & { code?: string }).code;
+          send(
+            res,
+            code === "not_found" ? 404 : 400,
+            apiError(
+              code === "not_found" ? "not_found" : "invalid",
+              e instanceof Error ? e.message : "phone export failed",
+            ),
+          );
+        }
         return;
       }
 

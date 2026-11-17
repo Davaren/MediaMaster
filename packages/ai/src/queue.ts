@@ -53,6 +53,8 @@ export type AnalyzeOptions = {
   faceTier?: "essential" | "enhanced" | "cloud";
   cloudFaceProvider?: "ollama" | "aws-rekognition" | "azure-face";
   cloudFaceEndpoint?: { url: string; apiKey?: string; model?: string };
+  cloudFaceAws?: { region: string; accessKeyId: string; secretAccessKey: string };
+  cloudFaceAzure?: { endpoint: string; key: string };
   videoFaceMode?: "off" | "poster" | "multi-sample";
   /** openai | ollama | none — none skips vision even if a URL is present */
   captionProvider?: "openai" | "ollama" | "none";
@@ -187,10 +189,26 @@ export class AiQueue {
     };
   }
 
-  private async resolveOriginalPaths(
+  private async resolveAnalyzeMedia(
     catalogId: string,
     fileIds: string[],
-  ): Promise<Record<string, string | null>> {
+  ): Promise<
+    Record<string, { path: string | null; kind: string; duration: number | null }>
+  > {
+    const { extensionOf, kindFromExtension } = await import("@mediamaster/shared");
+    const inferKind = (
+      p: string | null,
+      kind?: string,
+      name?: string | null,
+    ): string => {
+      if (kind === "video" || kind === "photo" || kind === "audio") return kind;
+      for (const candidate of [p, name]) {
+        if (!candidate) continue;
+        const inferred = kindFromExtension(extensionOf(candidate));
+        if (inferred) return inferred;
+      }
+      return kind ?? "photo";
+    };
     const cat = this.catalogueBase();
     if (!cat) return {};
     try {
@@ -203,14 +221,46 @@ export class AiQueue {
         body: JSON.stringify({ catalogId, fileIds }),
       });
       if (!r.ok) return {};
-      const body = (await r.json()) as { paths?: Record<string, string | null> };
-      return body.paths ?? {};
+      const body = (await r.json()) as {
+        paths?: Record<string, string | null>;
+        media?: Record<
+          string,
+          {
+            path: string | null;
+            kind: string;
+            duration: number | null;
+            name?: string | null;
+          }
+        >;
+      };
+      const out: Record<
+        string,
+        { path: string | null; kind: string; duration: number | null }
+      > = {};
+      if (body.media) {
+        for (const [id, m] of Object.entries(body.media)) {
+          out[id] = {
+            path: m.path,
+            kind: inferKind(m.path, m.kind, m.name),
+            duration: m.duration ?? null,
+          };
+        }
+        return out;
+      }
+      for (const [id, p] of Object.entries(body.paths ?? {})) {
+        out[id] = { path: p, kind: inferKind(p), duration: null };
+      }
+      return out;
     } catch {
       return {};
     }
   }
 
-  private async listPhotosForScan(catalogId: string, force: boolean): Promise<string[]> {
+  private async listPhotosForScan(
+    catalogId: string,
+    force: boolean,
+    includeVideos = false,
+  ): Promise<string[]> {
     const cat = this.catalogueBase();
     if (!cat) return [];
     try {
@@ -220,7 +270,7 @@ export class AiQueue {
           "Content-Type": "application/json",
           "x-internal-token": cat.token,
         },
-        body: JSON.stringify({ catalogId, force }),
+        body: JSON.stringify({ catalogId, force, includeVideos }),
       });
       if (!r.ok) return [];
       const body = (await r.json()) as { fileIds?: string[] };
@@ -299,6 +349,7 @@ export class AiQueue {
     fileIds: string[],
     modelsDir: string,
     update: (partial: Partial<TaskProgress>) => boolean,
+    imagePathsByFile: Map<string, string[]>,
   ): Promise<{ scored: number; flagged: number; skipped?: string; failed: number }> {
     if (opts.nsfw === false) return { scored: 0, flagged: 0, failed: 0 };
     const { isNsfwModelPresent } = await import("./nsfwModelDownload.js");
@@ -307,9 +358,6 @@ export class AiQueue {
     }
     const { scoreNsfwImage } = await import("./nsfw.js");
     const threshold = opts.nsfwThreshold ?? 0.7;
-    const paths = opts.catalogId
-      ? await this.resolveOriginalPaths(opts.catalogId, fileIds)
-      : {};
     let scored = 0;
     let flagged = 0;
     let failed = 0;
@@ -322,27 +370,32 @@ export class AiQueue {
         progress: 0.5 + 0.05 * (i / Math.max(1, fileIds.length)),
         message: `NSFW ${i + 1}/${fileIds.length}`,
       });
-      const abs = paths[fileId] ?? null;
-      if (!abs) {
+      const paths = imagePathsByFile.get(fileId) ?? [];
+      if (!paths.length) {
         failed += 1;
         continue;
       }
-      let score: number | null = null;
-      for (let attempt = 0; attempt < 2; attempt++) {
-        score = await scoreNsfwImage(abs, modelsDir);
-        if (score !== null) break;
+      let best: number | null = null;
+      for (const abs of paths) {
+        let score: number | null = null;
+        for (let attempt = 0; attempt < 2; attempt++) {
+          score = await scoreNsfwImage(abs, modelsDir);
+          if (score !== null) break;
+        }
+        if (score === null) continue;
+        if (best === null || score > best) best = score;
       }
-      if (score === null) {
+      if (best === null) {
         failed += 1;
         continue;
       }
-      const flag = score >= threshold;
+      const flag = best >= threshold;
       const ok = await this.callAnalysisIngest({
         catalogId: opts.catalogId,
         profileId: opts.profileId,
         force: !!opts.force,
         fileId,
-        nsfwScore: score,
+        nsfwScore: best,
         nsfwFlagged: flag,
         clearAutoNsfw: !flag || undefined,
         nsfwThreshold: threshold,
@@ -364,6 +417,7 @@ export class AiQueue {
     fileIds: string[],
     update: (partial: Partial<TaskProgress>) => boolean,
     optsExtra: { skipNsfwIngest?: boolean } = {},
+    visionPathByFile: Map<string, string | null> = new Map(),
   ): Promise<{ captions: number; tags: number; skipped?: string; failed: number }> {
     const wantTags = !!opts.steps?.tags;
     const wantCaptions = !!opts.steps?.captions;
@@ -389,9 +443,6 @@ export class AiQueue {
     let captions = 0;
     let tags = 0;
     let failed = 0;
-    const paths = opts.catalogId
-      ? await this.resolveOriginalPaths(opts.catalogId, fileIds)
-      : {};
 
     for (let i = 0; i < fileIds.length; i++) {
       const j = this.jobs.get(taskId);
@@ -403,7 +454,7 @@ export class AiQueue {
         progress: 0.55 + 0.35 * (i / Math.max(1, fileIds.length)),
         message: `Vision ${i + 1}/${fileIds.length}`,
       });
-      const abs = paths[fileId] ?? null;
+      const abs = visionPathByFile.get(fileId) ?? null;
       if (!abs) {
         failed += 1;
         continue;
@@ -499,10 +550,58 @@ export class AiQueue {
       return;
     }
 
+    const videoFaceMode = opts.videoFaceMode ?? "poster";
+    const includeVideos = videoFaceMode !== "off";
     let fileIds = opts.fileIds?.length
       ? opts.fileIds
-      : await this.listPhotosForScan(opts.catalogId, !!opts.force);
+      : await this.listPhotosForScan(opts.catalogId, !!opts.force, includeVideos);
     if (!fileIds.length && opts.fileIds?.length) fileIds = opts.fileIds;
+
+    const { extractVideoAnalyzeFrames } = await import("./videoFrames.js");
+
+    const detectPathsByFile = new Map<string, string[]>();
+    const visionPathByFile = new Map<string, string | null>();
+    const frameCleanups: Array<() => void> = [];
+    const mediaMeta = await this.resolveAnalyzeMedia(opts.catalogId, fileIds);
+    if (!includeVideos) {
+      fileIds = fileIds.filter((id) => mediaMeta[id]?.kind !== "video");
+    }
+    for (const fileId of fileIds) {
+      const meta = mediaMeta[fileId];
+      if (!meta?.path) {
+        detectPathsByFile.set(fileId, []);
+        visionPathByFile.set(fileId, null);
+        continue;
+      }
+      if (meta.kind === "video") {
+        const frames = await extractVideoAnalyzeFrames(
+          meta.path,
+          videoFaceMode,
+          meta.duration,
+        );
+        frameCleanups.push(frames.cleanup);
+        if (!frames.jpegPaths.length) {
+          console.warn(
+            `[ai] video frame extract failed for ${fileId} mode=${videoFaceMode} path=${meta.path}`,
+          );
+        }
+        detectPathsByFile.set(fileId, frames.jpegPaths);
+        visionPathByFile.set(fileId, frames.visionJpegPath);
+      } else {
+        detectPathsByFile.set(fileId, [meta.path]);
+        visionPathByFile.set(fileId, meta.path);
+      }
+    }
+    const cleanupFrames = () => {
+      for (const c of frameCleanups) {
+        try {
+          c();
+        } catch {
+          /* ignore */
+        }
+      }
+      frameCleanups.length = 0;
+    };
 
     let ingested = 0;
     let onnxFaces = 0;
@@ -511,11 +610,13 @@ export class AiQueue {
     let session = null as Awaited<ReturnType<typeof openFaceSession>>;
     let enhancedSession: EnhancedSession | null = null;
 
+    try {
     if (doFaces) {
       const tier = opts.faceTier ?? "essential";
       const {
         resolveEnhancedModels,
         modelsPresent: modelsPresentFn,
+        mergeFacesByEmbedding,
       } = await import("./faces.js");
       const essentialModels = resolveEssentialModels(modelsDir);
       const enhancedModels = resolveEnhancedModels(modelsDir);
@@ -524,10 +625,22 @@ export class AiQueue {
           ? {
               provider: opts.cloudFaceProvider ?? "ollama",
               endpoint: opts.cloudFaceEndpoint,
+              aws: opts.cloudFaceAws,
+              azure: opts.cloudFaceAzure,
             }
           : undefined;
       if (tier === "cloud") {
-        hasModels = !!(cloudOpts?.provider === "ollama" && cloudOpts.endpoint?.url);
+        if (cloudOpts?.provider === "aws-rekognition") {
+          hasModels = !!(
+            cloudOpts.aws?.region &&
+            cloudOpts.aws?.accessKeyId &&
+            cloudOpts.aws?.secretAccessKey
+          );
+        } else if (cloudOpts?.provider === "azure-face") {
+          hasModels = !!(cloudOpts.azure?.endpoint && cloudOpts.azure?.key);
+        } else {
+          hasModels = !!cloudOpts?.endpoint?.url;
+        }
       } else if (tier === "enhanced") {
         hasModels = modelsPresentFn(enhancedModels);
         if (hasModels) {
@@ -543,11 +656,11 @@ export class AiQueue {
         hasModels = !!(hasModels && session);
       }
 
-      if (tier === "cloud" && cloudOpts?.provider === "ollama" && !cloudOpts.endpoint?.url) {
+      if (tier === "cloud" && !hasModels) {
         update({
           phase: "faces",
           progress: 0.1,
-          message: "cloud_ollama_unconfigured — writing placeholder faces",
+          message: "cloud face provider unconfigured — writing placeholder faces",
         });
       } else if (!hasModels) {
         update({
@@ -561,8 +674,8 @@ export class AiQueue {
           progress: 0.08,
           message:
             tier === "enhanced"
-              ? "Scanning photos with Enhanced face models"
-              : "Scanning photos for faces",
+              ? "Scanning media with Enhanced face models"
+              : "Scanning media for faces",
         });
       }
 
@@ -575,21 +688,29 @@ export class AiQueue {
             this.emit("task.finished", j.task);
             this.jobs.delete(taskId);
           }
+          cleanupFrames();
           return;
         }
         const batch = fileIds.slice(i, i + batchSize);
-        const paths = await this.resolveOriginalPaths(opts.catalogId, batch);
         const faces = [];
         for (const fileId of batch) {
-          const detected = await detectFacesForPhoto(
-            fileId,
-            paths[fileId] ?? null,
-            modelsDir,
-            tier,
-            session,
-            { cloud: cloudOpts, enhancedSession },
-          );
-          for (const f of detected) {
+          const samplePaths = detectPathsByFile.get(fileId) ?? [];
+          if (!samplePaths.length) continue;
+          const collected = [];
+          for (const samplePath of samplePaths) {
+            const detected = await detectFacesForPhoto(
+              fileId,
+              samplePath,
+              modelsDir,
+              tier,
+              session,
+              { cloud: cloudOpts, enhancedSession },
+            );
+            collected.push(...detected);
+          }
+          const merged =
+            samplePaths.length > 1 ? mergeFacesByEmbedding(collected) : collected;
+          for (const f of merged) {
             if (f.source === "onnx") onnxFaces += 1;
             else stubFaces += 1;
             faces.push(f);
@@ -636,11 +757,18 @@ export class AiQueue {
       doVision || doNsfwOnnx
         ? fileIds.length > 0
           ? fileIds
-          : await this.listPhotosForScan(opts.catalogId, true)
+          : await this.listPhotosForScan(opts.catalogId, true, includeVideos)
         : [];
     let onnxNsfwReady = false;
     if (doNsfwOnnx) {
-      const nsfw = await this.runNsfwOnnxPass(taskId, opts, visionIds, modelsDir, update);
+      const nsfw = await this.runNsfwOnnxPass(
+        taskId,
+        opts,
+        visionIds,
+        modelsDir,
+        update,
+        detectPathsByFile,
+      );
       if (nsfw.skipped) nsfwMsg = ` · nsfw: ${nsfw.skipped}`;
       else {
         onnxNsfwReady = nsfw.scored > 0;
@@ -650,10 +778,17 @@ export class AiQueue {
       }
     }
     if (doVision) {
-      const vision = await this.runVisionPass(taskId, opts, visionIds, update, {
-        // Prefer dedicated ONNX scores when the pass already wrote flags.
-        skipNsfwIngest: onnxNsfwReady,
-      });
+      const vision = await this.runVisionPass(
+        taskId,
+        opts,
+        visionIds,
+        update,
+        {
+          // Prefer dedicated ONNX scores when the pass already wrote flags.
+          skipNsfwIngest: onnxNsfwReady,
+        },
+        visionPathByFile,
+      );
       if (vision.skipped) visionMsg = ` · skipped: ${vision.skipped}`;
       else
         visionMsg = ` · captions=${vision.captions} tags=${vision.tags}${
@@ -661,9 +796,16 @@ export class AiQueue {
         }`;
     } else if (doNsfwOnnx && !onnxNsfwReady && hasCaptionEndpoint) {
       // NSFW-only vision fallback when tags/captions steps are off.
-      const vision = await this.runVisionPass(taskId, opts, visionIds, update, {
-        skipNsfwIngest: false,
-      });
+      const vision = await this.runVisionPass(
+        taskId,
+        opts,
+        visionIds,
+        update,
+        {
+          skipNsfwIngest: false,
+        },
+        visionPathByFile,
+      );
       if (vision.skipped) nsfwMsg = `${nsfwMsg} · nsfwVision: ${vision.skipped}`;
       else if (vision.failed)
         nsfwMsg = `${nsfwMsg} · nsfwVisionFailed=${vision.failed}`;
@@ -726,6 +868,9 @@ export class AiQueue {
       j.task = finished;
       this.emit("task.finished", finished);
       this.jobs.delete(taskId);
+    }
+    } finally {
+      cleanupFrames();
     }
   }
 

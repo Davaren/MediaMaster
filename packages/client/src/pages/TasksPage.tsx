@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { useNavigate } from "react-router-dom";
 import { clientApi } from "../api";
 import { useApp } from "../state";
 import type { TaskProgress } from "@mediamaster/shared/browser";
@@ -6,6 +7,8 @@ import type { TaskProgress } from "@mediamaster/shared/browser";
 const JOB_TYPES = [
   "source_scan",
   "repair_scan",
+  "repair_recover",
+  "repair_apply",
   "straighten_batch",
   "brute_unlock",
   "analyze",
@@ -15,7 +18,8 @@ const JOB_TYPES = [
 ];
 
 export function TasksPage() {
-  const { catalogueTasks, aiTasks, messages } = useApp();
+  const { catalogueTasks, aiTasks, messages, locations } = useApp();
+  const navigate = useNavigate();
   const [allTasks, setAllTasks] = useState<TaskProgress[]>([]);
   const [filter, setFilter] = useState<string>("all");
 
@@ -35,15 +39,29 @@ export function TasksPage() {
   const visible = merged.filter((t) => filter === "all" || t.type === filter);
 
   function reopenWizard(task: TaskProgress) {
+    if (task.type === "repair_recover" || task.type === "repair_scan") {
+      let jobId = task.id;
+      try {
+        if (task.message?.startsWith("{")) {
+          const data = JSON.parse(task.message) as { jobId?: string };
+          if (data.jobId) jobId = data.jobId;
+        }
+      } catch {
+        /* use task.id */
+      }
+      const locationId = locations[0]?.id;
+      sessionStorage.setItem(
+        "wizard:repair",
+        JSON.stringify({ jobId, locationId, type: task.type }),
+      );
+      navigate("/tools/repair");
+      return;
+    }
     if (!task.message?.startsWith("{") && task.type !== "organize") return;
     try {
       const data = task.message?.startsWith("{") ? JSON.parse(task.message) : null;
       sessionStorage.setItem(`wizard:result:${task.id}`, JSON.stringify({ type: task.type, data, message: task.message }));
-      alert(
-        task.type === "repair_scan"
-          ? `Repair scan finished: ${task.message}`
-          : `Saved wizard result for ${task.type}. Open Tools to review organize/send plans.`,
-      );
+      alert(`Saved wizard result for ${task.type}. Open Tools to review organize/send plans.`);
     } catch {
       sessionStorage.setItem(`wizard:result:${task.id}`, task.message || "");
       alert(task.message || "Job finished");

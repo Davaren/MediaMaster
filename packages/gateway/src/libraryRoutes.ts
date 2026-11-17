@@ -72,6 +72,23 @@ function requireEditor(db: DeploymentDb, session: SessionRow, res: http.ServerRe
   return true;
 }
 
+async function secureVaultCatalogId(
+  workers: WorkerClient,
+  profileId: string,
+): Promise<string | null> {
+  try {
+    const r = await workers.catalogue("/secure-vault/status", {
+      method: "POST",
+      body: JSON.stringify({ profileId }),
+    });
+    if (!r.ok) return null;
+    const body = (await r.json()) as { catalogId?: string | null };
+    return body.catalogId ?? null;
+  } catch {
+    return null;
+  }
+}
+
 export async function handleLibraryRoutes(opts: {
   req: http.IncomingMessage;
   res: http.ServerResponse;
@@ -364,9 +381,12 @@ export async function handleLibraryRoutes(opts: {
     const mounts = db
       .prepare(`SELECT catalog_id FROM profile_mount WHERE profile_id = ?`)
       .all(profileId) as { catalog_id: string }[];
-    for (const m of mounts) {
+    const catalogIds = mounts.map((m) => m.catalog_id);
+    const vaultId = await secureVaultCatalogId(workers, profileId);
+    if (vaultId && !catalogIds.includes(vaultId)) catalogIds.push(vaultId);
+    for (const catalogId of catalogIds) {
       const r = await workers.catalogue(
-        `/items/${fileId}/detail?catalogId=${encodeURIComponent(m.catalog_id)}&profileId=${encodeURIComponent(profileId)}&restriction=${encodeURIComponent(session.restriction)}`,
+        `/items/${fileId}/detail?catalogId=${encodeURIComponent(catalogId)}&profileId=${encodeURIComponent(profileId)}&restriction=${encodeURIComponent(session.restriction)}`,
       );
       if (r.ok) {
         send(res, 200, await r.json());
@@ -386,18 +406,21 @@ export async function handleLibraryRoutes(opts: {
     };
     let items = body.items;
     if (!items && body.ids) {
-      // resolve catalog ids
+      // resolve catalog ids (profile mounts + secure vault)
       const mounts = db
         .prepare(`SELECT catalog_id FROM profile_mount WHERE profile_id = ?`)
         .all(profileId) as { catalog_id: string }[];
+      const catalogIds = mounts.map((m) => m.catalog_id);
+      const vaultId = await secureVaultCatalogId(workers, profileId);
+      if (vaultId && !catalogIds.includes(vaultId)) catalogIds.push(vaultId);
       items = [];
       for (const id of body.ids) {
-        for (const m of mounts) {
+        for (const catalogId of catalogIds) {
           const check = await workers.catalogue(
-            `/items/${id}?catalogId=${encodeURIComponent(m.catalog_id)}&profileId=${encodeURIComponent(profileId)}&restriction=${encodeURIComponent(session.restriction)}`,
+            `/items/${id}?catalogId=${encodeURIComponent(catalogId)}&profileId=${encodeURIComponent(profileId)}&restriction=${encodeURIComponent(session.restriction)}`,
           );
           if (check.ok) {
-            items.push({ catalogId: m.catalog_id, fileId: id });
+            items.push({ catalogId, fileId: id });
             break;
           }
         }
@@ -683,7 +706,13 @@ export async function handleLibraryRoutes(opts: {
 
   if (req.method === "POST" && pathname === "/api/jobs/repair-scan") {
     if (!requireEditor(db, ctx.session, res)) return true;
-    const body = (await readJson(req)) as { locationId?: string };
+    const body = (await readJson(req)) as {
+      locationId?: string;
+      fileIds?: string[];
+      scopeMode?: "unhealthy" | "all";
+      aiFillGreen?: boolean;
+      strategies?: string[];
+    };
     const mount = db
       .prepare(`SELECT catalog_id FROM profile_mount WHERE id = ? AND profile_id = ?`)
       .get(body.locationId, profileId) as { catalog_id: string } | undefined;
@@ -691,11 +720,124 @@ export async function handleLibraryRoutes(opts: {
       send(res, 404, apiError("not_found", "Location not found"));
       return true;
     }
-    const r = await workers.catalogue("/jobs/repair-scan", {
+    const r = await workers.catalogue("/jobs/repair-recover", {
       method: "POST",
-      body: JSON.stringify({ catalogId: mount.catalog_id, profileId }),
+      body: JSON.stringify({
+        catalogId: mount.catalog_id,
+        profileId,
+        fileIds: body.fileIds,
+        scopeMode: body.scopeMode,
+        aiFillGreen: body.aiFillGreen,
+        strategies: body.strategies,
+      }),
     });
     send(res, r.status, await r.json());
+    return true;
+  }
+
+  if (req.method === "POST" && pathname === "/api/jobs/repair-recover") {
+    if (!requireEditor(db, ctx.session, res)) return true;
+    const body = (await readJson(req)) as {
+      locationId?: string;
+      fileIds?: string[];
+      scopeMode?: "unhealthy" | "all";
+      aiFillGreen?: boolean;
+      strategies?: string[];
+    };
+    const mount = db
+      .prepare(`SELECT catalog_id FROM profile_mount WHERE id = ? AND profile_id = ?`)
+      .get(body.locationId, profileId) as { catalog_id: string } | undefined;
+    if (!mount) {
+      send(res, 404, apiError("not_found", "Location not found"));
+      return true;
+    }
+    const r = await workers.catalogue("/jobs/repair-recover", {
+      method: "POST",
+      body: JSON.stringify({
+        catalogId: mount.catalog_id,
+        profileId,
+        fileIds: body.fileIds,
+        scopeMode: body.scopeMode,
+        aiFillGreen: body.aiFillGreen,
+        strategies: body.strategies,
+      }),
+    });
+    send(res, r.status, await r.json());
+    return true;
+  }
+
+  if (req.method === "POST" && pathname === "/api/jobs/repair-apply") {
+    if (!requireEditor(db, ctx.session, res)) return true;
+    const body = (await readJson(req)) as {
+      locationId?: string;
+      jobId?: string;
+      selections?: Array<{ fileId: string; strategyId: string }>;
+    };
+    const mount = db
+      .prepare(`SELECT catalog_id FROM profile_mount WHERE id = ? AND profile_id = ?`)
+      .get(body.locationId, profileId) as { catalog_id: string } | undefined;
+    if (!mount || !body.jobId || !body.selections?.length) {
+      send(res, 400, apiError("invalid", "locationId, jobId, selections required"));
+      return true;
+    }
+    const r = await workers.catalogue("/jobs/repair-apply", {
+      method: "POST",
+      body: JSON.stringify({
+        catalogId: mount.catalog_id,
+        profileId,
+        jobId: body.jobId,
+        selections: body.selections,
+      }),
+    });
+    send(res, r.status, await r.json());
+    return true;
+  }
+
+  if (req.method === "GET" && pathname.match(/^\/api\/jobs\/repair-recover\/[^/]+\/manifest$/)) {
+    const jobId = pathname.split("/")[4];
+    const locationId = url.searchParams.get("locationId") || "";
+    const mount = db
+      .prepare(`SELECT catalog_id FROM profile_mount WHERE id = ? AND profile_id = ?`)
+      .get(locationId, profileId) as { catalog_id: string } | undefined;
+    if (!mount || !jobId) {
+      send(res, 400, apiError("invalid", "locationId and jobId required"));
+      return true;
+    }
+    const r = await workers.catalogue(
+      `/jobs/repair-recover/${encodeURIComponent(jobId)}/manifest?catalogId=${encodeURIComponent(mount.catalog_id)}`,
+    );
+    send(res, r.status, await r.json());
+    return true;
+  }
+
+  if (req.method === "GET" && pathname.match(/^\/api\/items\/[^/]+\/repair-candidate$/)) {
+    const fileId = pathname.split("/")[3];
+    const locationId = url.searchParams.get("locationId") || "";
+    const jobId = url.searchParams.get("jobId") || "";
+    const strategy = url.searchParams.get("strategy") || "";
+    const preview = url.searchParams.get("preview") || "0";
+    const mount = db
+      .prepare(`SELECT catalog_id FROM profile_mount WHERE id = ? AND profile_id = ?`)
+      .get(locationId, profileId) as { catalog_id: string } | undefined;
+    if (!mount || !jobId || !strategy) {
+      send(res, 400, apiError("invalid", "locationId, jobId, strategy required"));
+      return true;
+    }
+    const qs = new URLSearchParams({
+      catalogId: mount.catalog_id,
+      jobId,
+      strategy,
+      preview,
+    });
+    const r = await workers.catalogue(`/items/${encodeURIComponent(fileId)}/repair-candidate?${qs}`);
+    if (!r.ok) {
+      send(res, r.status, await r.json().catch(() => apiError("not_found", "candidate not found")));
+      return true;
+    }
+    const buf = Buffer.from(await r.arrayBuffer());
+    const type = r.headers.get("content-type") || "image/jpeg";
+    res.writeHead(200, { "Content-Type": type, "Cache-Control": "no-store" });
+    res.end(buf);
     return true;
   }
 
@@ -1028,6 +1170,58 @@ export async function handleLibraryRoutes(opts: {
     return true;
   }
 
+  if (req.method === "POST" && pathname === "/api/faces/update-box") {
+    if (!requireEditor(db, ctx.session, res)) return true;
+    const body = (await readJson(req)) as {
+      catalogId?: string;
+      locationId?: string;
+      faceId?: string;
+      x?: number;
+      y?: number;
+      w?: number;
+      h?: number;
+    };
+    let catalogId = body.catalogId;
+    if (!catalogId && body.locationId) {
+      catalogId = (
+        db
+          .prepare(`SELECT catalog_id FROM profile_mount WHERE id = ? AND profile_id = ?`)
+          .get(body.locationId, profileId) as { catalog_id: string } | undefined
+      )?.catalog_id;
+    }
+    if (!catalogId) {
+      catalogId = (
+        db
+          .prepare(`SELECT catalog_id FROM profile_mount WHERE profile_id = ? LIMIT 1`)
+          .get(profileId) as { catalog_id: string } | undefined
+      )?.catalog_id;
+    }
+    if (
+      !catalogId ||
+      !body.faceId ||
+      body.x == null ||
+      body.y == null ||
+      body.w == null ||
+      body.h == null
+    ) {
+      send(res, 400, apiError("invalid", "catalog, faceId, and box required"));
+      return true;
+    }
+    const r = await workers.catalogue("/faces/update-box", {
+      method: "POST",
+      body: JSON.stringify({
+        catalogId,
+        faceId: body.faceId,
+        x: body.x,
+        y: body.y,
+        w: body.w,
+        h: body.h,
+      }),
+    });
+    send(res, r.status, await r.json());
+    return true;
+  }
+
   const faceReviewedMatch = pathname.match(/^\/api\/faces\/([^/]+)\/reviewed$/);
   if (req.method === "POST" && faceReviewedMatch) {
     if (!requireEditor(db, ctx.session, res)) return true;
@@ -1181,6 +1375,59 @@ export async function handleLibraryRoutes(opts: {
     return true;
   }
 
+  // Secure vault
+  if (pathname.startsWith("/api/secure-vault")) {
+    if (req.method === "POST" && pathname === "/api/secure-vault/status") {
+      const r = await workers.catalogue("/secure-vault/status", {
+        method: "POST",
+        body: JSON.stringify({ profileId }),
+      });
+      send(res, r.status, await r.json());
+      return true;
+    }
+    if (req.method === "POST" && pathname === "/api/secure-vault/setup") {
+      if (!requireEditor(db, ctx.session, res)) return true;
+      const body = (await readJson(req)) as { passphrase?: string };
+      const r = await workers.catalogue("/secure-vault/setup", {
+        method: "POST",
+        body: JSON.stringify({ profileId, passphrase: body.passphrase }),
+      });
+      send(res, r.status, await r.json());
+      return true;
+    }
+    if (req.method === "POST" && pathname === "/api/secure-vault/unlock") {
+      const body = (await readJson(req)) as { passphrase?: string };
+      const r = await workers.catalogue("/secure-vault/unlock", {
+        method: "POST",
+        body: JSON.stringify({ profileId, passphrase: body.passphrase }),
+      });
+      send(res, r.status, await r.json());
+      return true;
+    }
+    if (req.method === "POST" && pathname === "/api/secure-vault/lock") {
+      const r = await workers.catalogue("/secure-vault/lock", {
+        method: "POST",
+        body: JSON.stringify({ profileId }),
+      });
+      send(res, r.status, await r.json());
+      return true;
+    }
+    if (req.method === "POST" && pathname === "/api/secure-vault/change-passphrase") {
+      if (!requireEditor(db, ctx.session, res)) return true;
+      const body = (await readJson(req)) as { oldPassphrase?: string; newPassphrase?: string };
+      const r = await workers.catalogue("/secure-vault/change-passphrase", {
+        method: "POST",
+        body: JSON.stringify({
+          profileId,
+          oldPassphrase: body.oldPassphrase,
+          newPassphrase: body.newPassphrase,
+        }),
+      });
+      send(res, r.status, await r.json());
+      return true;
+    }
+  }
+
   // Uploads
   if (req.method === "POST" && pathname === "/api/uploads") {
     if (!requireEditor(db, ctx.session, res)) return true;
@@ -1188,18 +1435,35 @@ export async function handleLibraryRoutes(opts: {
       locationId?: string;
       albumId?: string | null;
       duplicatePolicy?: "skip" | "keep-both";
+      secure?: boolean;
       files?: Array<{ name: string; relativePath: string }>;
     };
-    if (!body.locationId || !body.files?.length) {
-      send(res, 400, apiError("invalid", "locationId and files required"));
+    if (!body.files?.length) {
+      send(res, 400, apiError("invalid", "files required"));
       return true;
     }
-    const mount = db
-      .prepare(`SELECT catalog_id FROM profile_mount WHERE id = ? AND profile_id = ?`)
-      .get(body.locationId, profileId) as { catalog_id: string } | undefined;
-    if (!mount) {
-      send(res, 404, apiError("not_found", "Location not found"));
-      return true;
+    let catalogId: string | undefined;
+    let locationId = body.locationId || "";
+    if (body.secure) {
+      catalogId = (await secureVaultCatalogId(workers, profileId)) ?? undefined;
+      if (!catalogId) {
+        send(res, 400, apiError("invalid", "Vault is not configured"));
+        return true;
+      }
+    } else {
+      if (!body.locationId) {
+        send(res, 400, apiError("invalid", "locationId and files required"));
+        return true;
+      }
+      const mount = db
+        .prepare(`SELECT catalog_id FROM profile_mount WHERE id = ? AND profile_id = ?`)
+        .get(body.locationId, profileId) as { catalog_id: string } | undefined;
+      if (!mount) {
+        send(res, 404, apiError("not_found", "Location not found"));
+        return true;
+      }
+      catalogId = mount.catalog_id;
+      locationId = body.locationId;
     }
     const id = newId();
     const r = await workers.catalogue("/uploads/start", {
@@ -1207,10 +1471,11 @@ export async function handleLibraryRoutes(opts: {
       body: JSON.stringify({
         id,
         profileId,
-        locationId: body.locationId,
-        catalogId: mount.catalog_id,
+        locationId,
+        catalogId,
         albumId: body.albumId ?? null,
         duplicatePolicy: body.duplicatePolicy || "skip",
+        secure: !!body.secure,
         files: body.files,
       }),
     });

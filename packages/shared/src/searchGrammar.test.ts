@@ -59,3 +59,23 @@ test("libraryFilter parses rank 4+ and alone", () => {
   assert.equal(filter.alone, true);
   assert.equal(filter.mappedPeopleCount, 1);
 });
+
+test("libraryFilter bare person name keeps text for broad search", () => {
+  const people = [{ id: "b1", name: "Barbie", photoCount: 4 }];
+  const filter = libraryFilter("Barbie", { people, now });
+  assert.deepEqual(filter.personIds, ["b1"]);
+  assert.equal(filter.text?.toLowerCase(), "barbie");
+});
+
+test("libraryFilter photos of person stays people-only without text", () => {
+  const people = [{ id: "b1", name: "Barbie", photoCount: 4 }];
+  const filter = libraryFilter("photos of Barbie", { people, now });
+  assert.deepEqual(filter.personIds, ["b1"]);
+  assert.equal(filter.text, undefined);
+});
+
+test("libraryFilter unresolved bare text becomes filter.text", () => {
+  const filter = libraryFilter("sunset", { people: [], now });
+  assert.equal(filter.personIds, undefined);
+  assert.equal(filter.text?.toLowerCase(), "sunset");
+});

@@ -87,8 +87,8 @@ Rough coverage (by spec area, judgmental): **~85–90%** of user-visible behavio
 | Native folder picker / drag-drop add | §5.1 | Path text field primary |
 | Search Hub **Ctrl/Cmd+K** | §6.3 / §27 | Hub on browse; global shortcut not confirmed as MM |
 | Assistant undo/previous search / animate avatar flows | §16 | Apply-to-browse partial; animate chains thin |
-| Phone: Contacts/Calendar/Notes/Email/Calls/Apps depth | §14 | Categories exist; MM has richer pane readers |
-| Apps sandbox WhatsApp/Telegram readers | §14 | Partial / detect-dependent |
+| Phone: Contacts/Calendar/Notes/Email/Calls/Apps depth | §14 | Email/calls/voicemail detail + forensic Apps registry shipped; Takeout Hangouts/vCard added |
+| Apps sandbox WhatsApp/Telegram readers | §14 | Registry: WA (incl crypt), TG, Skype, Signal, Tier2/3/vault/share — schema-dependent depth |
 | iCloud network download | Non-goal | Correctly out of scope; stub marker only |
 | Mobile Capacitor photo library | §20 / Phase 10–11 | Fixture adapter only |
 | Mobile local duplicates scan | §20 | Alert stub |

@@ -49,3 +49,21 @@ test("formatAssistantContext includes ids and guidance for multiple selections",
   assert.match(text, /Focused edit target: room\.jpg id=a1/);
   assert.match(text, /primaryFileId/);
 });
+
+test("formatAssistantContext highlights @-mentioned targets", () => {
+  const text = formatAssistantContext({
+    selectedMedia: [
+      { id: "a1", name: "room.jpg", kind: "photo" },
+      { id: "b2", name: "rug.jpg", kind: "photo" },
+    ],
+    focusedMediaId: "a1",
+    mentionedTargets: [
+      { kind: "library", label: "rug.jpg", mediaId: "b2" },
+      { kind: "generated", label: "Generated 1" },
+    ],
+  });
+  assert.match(text, /User @-mentioned this turn \(2\)/);
+  assert.match(text, /rug\.jpg id=b2 \(library\)/);
+  assert.match(text, /Generated 1 \(generated preview\)/);
+  assert.match(text, /Primary @-mention: Generated 1/);
+});

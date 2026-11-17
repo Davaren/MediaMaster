@@ -82,25 +82,28 @@ function attachTee(stdout: Readable, file: fs.WriteStream, client: PassThrough):
 }
 
 /**
- * Browser playback for AVI and other non-native containers.
- * The first viewer receives a fragmented MP4 as it is encoded. The finished
- * file is remuxed to a faststart MP4 so later plays can seek.
+ * Browser playback for AVI, QuickTime `.mov`, HEVC, and other non-native media.
+ * - `transcode` (default): first viewer gets a fragmented H.264 MP4 stream; the
+ *   finished file is remuxed to faststart MP4 for later seeks.
+ * - `remux`: H.264-in-.mov (etc.) is copied into a browser-safe MP4 without re-encode.
  */
 export function openPlayableVideo(opts: {
   dataDir: string;
   catalogId: string;
   fileId: string;
   sourcePath: string;
+  mode?: "transcode" | "remux";
 }): PlayableOpen {
   assertSafeId(opts.catalogId);
   assertSafeId(opts.fileId);
+  const mode = opts.mode ?? "transcode";
   const dest = playbackPath(opts.dataDir, opts.catalogId, opts.fileId);
   if (isFresh(dest, opts.sourcePath)) return { kind: "file", path: dest };
 
-  const key = `${opts.catalogId}:${opts.fileId}`;
+  const key = `${opts.catalogId}:${opts.fileId}:${mode}`;
   let job = jobs.get(key);
   if (!job) {
-    job = startJob(opts.sourcePath, dest);
+    job = mode === "remux" ? startRemuxJob(opts.sourcePath, dest) : startJob(opts.sourcePath, dest);
     jobs.set(key, job);
     void job.done.finally(() => {
       if (jobs.get(key) === job) jobs.delete(key);
@@ -112,6 +115,52 @@ export function openPlayableVideo(opts: {
     return { kind: "stream", stream, done: job.done };
   }
   return { kind: "pending", done: job.done };
+}
+
+function startRemuxJob(sourcePath: string, dest: string): Job {
+  const sourceStat = fs.statSync(sourcePath);
+  fs.mkdirSync(path.dirname(dest), { recursive: true });
+  const part = `${dest}.part`;
+  fs.rmSync(part, { force: true });
+  fs.rmSync(dest, { force: true });
+  fs.rmSync(`${dest}.meta.json`, { force: true });
+
+  const done = runFfmpeg([
+    "-nostdin",
+    "-y",
+    "-hide_banner",
+    "-loglevel",
+    "error",
+    "-i",
+    sourcePath,
+    "-map",
+    "0:v:0",
+    "-map",
+    "0:a:0?",
+    "-c",
+    "copy",
+    "-movflags",
+    "+faststart",
+    "-f",
+    "mp4",
+    part,
+  ]).then(() => {
+    if (!fs.existsSync(part) || fs.statSync(part).size < 32) {
+      throw new Error("ffmpeg remux produced no video");
+    }
+    fs.renameSync(part, dest);
+    fs.writeFileSync(
+      `${dest}.meta.json`,
+      JSON.stringify({ size: sourceStat.size, mtimeMs: sourceStat.mtimeMs, mode: "remux" }),
+    );
+    return dest;
+  }).catch((err: unknown) => {
+    fs.rmSync(part, { force: true });
+    fs.rmSync(dest, { force: true });
+    throw err instanceof Error ? err : new Error(String(err));
+  });
+
+  return { done, stream: null };
 }
 
 function startJob(sourcePath: string, dest: string): Job {
