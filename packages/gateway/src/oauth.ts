@@ -285,6 +285,46 @@ function tokenEndpoint(provider: AuthProviderId, tenant: string | null): string 
   return `https://login.microsoftonline.com/${t}/oauth2/v2.0/token`;
 }
 
+function forbidAllowList(): never {
+  throw Object.assign(new Error("Email not on allow-list"), { code: "forbidden" });
+}
+
+/** Exact email or domain (`@example.com`). Empty list matches nothing. */
+export function isAllowed(db: DeploymentDb, email: string): boolean {
+  const entries = db.prepare(`SELECT value FROM allow_entry`).all() as { value: string }[];
+  if (!entries.length) return false;
+  const lower = email.toLowerCase();
+  const domain = lower.split("@")[1];
+  return entries.some((e) => {
+    const v = e.value.toLowerCase();
+    if (v.startsWith("@")) return domain === v.slice(1);
+    return lower === v;
+  });
+}
+
+function allowListEntryCount(db: DeploymentDb): number {
+  return (db.prepare(`SELECT COUNT(*) AS c FROM allow_entry`).get() as { c: number }).c;
+}
+
+/**
+ * Access rules:
+ * - Non-empty allow-list: every sign-in (new or returning) must match.
+ * - Empty allow-list + no accounts yet: first sign-in is ungated bootstrap admin.
+ * - Empty allow-list + accounts exist: returning users OK; new accounts blocked.
+ */
+function assertAuthorizedForSignIn(
+  db: DeploymentDb,
+  identity: CompletedIdentity,
+  opts: { isNewAccount: boolean; accountCount: number },
+): void {
+  const hasAllowList = allowListEntryCount(db) > 0;
+  if (!hasAllowList) {
+    if (opts.isNewAccount && opts.accountCount > 0) forbidAllowList();
+    return;
+  }
+  if (!identity.email || !isAllowed(db, identity.email)) forbidAllowList();
+}
+
 export function upsertAccountFromIdentity(
   db: DeploymentDb,
   identity: CompletedIdentity,
@@ -295,7 +335,12 @@ export function upsertAccountFromIdentity(
     )
     .get(identity.provider, identity.subject) as { account_id: string } | undefined;
 
+  const accountCount = (
+    db.prepare(`SELECT COUNT(*) AS c FROM account`).get() as { c: number }
+  ).c;
+
   if (existing) {
+    assertAuthorizedForSignIn(db, identity, { isNewAccount: false, accountCount });
     db.prepare(
       `UPDATE linked_identity SET email = ?, display_name = ? WHERE provider = ? AND subject = ?`,
     ).run(identity.email, identity.displayName, identity.provider, identity.subject);
@@ -305,15 +350,7 @@ export function upsertAccountFromIdentity(
     return { accountId: existing.account_id, profileId: profile.id };
   }
 
-  // Assumption Q12: first sign-in is admin; later need allow-list
-  const accountCount = (
-    db.prepare(`SELECT COUNT(*) AS c FROM account`).get() as { c: number }
-  ).c;
-  if (accountCount > 0) {
-    if (!identity.email || !isAllowed(db, identity.email)) {
-      throw Object.assign(new Error("Email not on allow-list"), { code: "forbidden" });
-    }
-  }
+  assertAuthorizedForSignIn(db, identity, { isNewAccount: true, accountCount });
 
   const accountId = newId();
   const now = Date.now();
@@ -343,16 +380,4 @@ export function upsertAccountFromIdentity(
     }),
   );
   return { accountId, profileId };
-}
-
-function isAllowed(db: DeploymentDb, email: string): boolean {
-  const entries = db.prepare(`SELECT value FROM allow_entry`).all() as { value: string }[];
-  if (!entries.length) return false; // empty allow-list → no further accounts
-  const lower = email.toLowerCase();
-  const domain = lower.split("@")[1];
-  return entries.some((e) => {
-    const v = e.value.toLowerCase();
-    if (v.startsWith("@")) return domain === v.slice(1);
-    return lower === v;
-  });
 }

@@ -26,7 +26,10 @@ export function patchOverlay(overlay: CatalogDb, fileId: string, patch: OverlayP
   }
 
   if (patch.caption !== undefined) {
-    overlay.prepare(`UPDATE overlay SET caption = ? WHERE file_id = ?`).run(patch.caption, fileId);
+    overlay.prepare(`UPDATE overlay SET caption = ?, caption_source = 'user' WHERE file_id = ?`).run(
+      patch.caption,
+      fileId,
+    );
   }
   if (patch.notes !== undefined) {
     overlay.prepare(`UPDATE overlay SET notes = ? WHERE file_id = ?`).run(patch.notes, fileId);

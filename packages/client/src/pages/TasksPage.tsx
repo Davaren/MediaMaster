@@ -52,31 +52,50 @@ export function TasksPage() {
 
   return (
     <div>
-      <h1 style={{ fontSize: "1.25rem" }}>{messages.tasks}</h1>
-      <div className="toolbar" style={{ flexWrap: "wrap" }}>
-        <button type="button" className={`btn ${filter === "all" ? "primary" : ""}`} onClick={() => setFilter("all")}>
-          All
-        </button>
-        {JOB_TYPES.map((t) => (
-          <button key={t} type="button" className={`btn ${filter === t ? "primary" : ""}`} onClick={() => setFilter(t)}>
-            {t}
+      <div className="page-header">
+        <div className="page-header-main">
+          <h1 className="page-title">{messages.tasks}</h1>
+          <p className="page-sub">Catalogue and AI jobs across the library.</p>
+        </div>
+        <div className="page-header-actions">
+          <button type="button" className="btn primary" onClick={() => void clientApi.startAiFixture(25_000)}>
+            Start AI fixture job
           </button>
-        ))}
-        <button type="button" className="btn primary" onClick={() => void clientApi.startAiFixture(25_000)}>
-          Start AI fixture job
-        </button>
+        </div>
+      </div>
+      <div className="toolbar">
+        <div className="segmented">
+          <button type="button" className={filter === "all" ? "active" : undefined} onClick={() => setFilter("all")}>
+            All
+          </button>
+          {JOB_TYPES.map((t) => (
+            <button
+              key={t}
+              type="button"
+              className={filter === t ? "active" : undefined}
+              onClick={() => setFilter(t)}
+            >
+              {t}
+            </button>
+          ))}
+        </div>
       </div>
 
-      {visible.length === 0 ? <p style={{ color: "var(--muted)" }}>No tasks</p> : null}
+      {visible.length === 0 ? (
+        <div className="empty-state">
+          <h2>No tasks</h2>
+          <p>Running and recent jobs will appear here.</p>
+        </div>
+      ) : null}
 
       {visible.map((t) => (
-        <div key={t.id} className="task-row panel" style={{ marginBottom: "0.5rem" }}>
+        <div key={t.id} className="task-row panel full" style={{ marginBottom: "0.5rem" }}>
           <div>
             <strong>{t.type}</strong> · {t.track} · {t.phase} · {t.state}
             {typeof t.progress === "number" ? ` · ${Math.round(t.progress * 100)}%` : ""}
-            {t.message ? <div style={{ fontSize: "0.8rem", color: "var(--muted)" }}>{t.message}</div> : null}
+            {t.message ? <div className="helper-text">{t.message}</div> : null}
           </div>
-          <div className="toolbar">
+          <div className="toolbar" style={{ marginBottom: 0 }}>
             {(t.state === "done" || t.state === "error") && t.type !== "ai_fixture" ? (
               <button type="button" className="btn" onClick={() => reopenWizard(t)}>
                 Reopen result

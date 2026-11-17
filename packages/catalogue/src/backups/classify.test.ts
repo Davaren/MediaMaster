@@ -34,3 +34,31 @@ test("classifyIosMediaSource keeps camera SMS music and drops app sandboxes", ()
     null,
   );
 });
+
+test("classifyIosMediaSource skips PhotoData thumbnails and cloud stubs", () => {
+  assert.equal(
+    classifyIosMediaSource(
+      "CameraRollDomain",
+      "Media/PhotoData/Thumbnails/V2/PhotoData/PhotoCloudSharingData/x/100CLOUD/IMG_0008.JPG",
+    ),
+    null,
+  );
+  assert.equal(
+    classifyIosMediaSource(
+      "CameraRollDomain",
+      "Media/PhotoData/Thumbnails/V2/DCIM/104APPLE/IMG_4073.JPG",
+    ),
+    null,
+  );
+  assert.equal(
+    classifyIosMediaSource(
+      "CameraRollDomain",
+      "Media/PhotoData/Metadata/PhotoData/Sync/100SYNCD/IMG_0008.JPG",
+    ),
+    "camera",
+  );
+  assert.equal(
+    isSkippedBackupMediaPath("Media/PhotoData/Thumbnails/V2/DCIM/104APPLE/IMG_4073.JPG"),
+    true,
+  );
+});

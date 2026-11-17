@@ -99,7 +99,16 @@ export class Supervisor {
     const pkg = name === "catalogue" ? "catalogue" : "ai";
     const dist = path.join(repoRoot, "packages", pkg, "dist", "main.js");
     const src = path.join(repoRoot, "packages", pkg, "src", "main.ts");
-    if (fs.existsSync(dist)) {
+    // When the gateway itself is running under tsx (dev), prefer source so
+    // catalogue/ai pick up edits without a stale dist/ rebuild.
+    // tsx flags often land in execArgv (--import/--require), not argv.
+    const tsxMarker = (a: string) => /(?:^|[\\/])tsx(?:[\\/]|$)/i.test(a) || a === "tsx";
+    const runningUnderTsx =
+      process.execArgv.some(tsxMarker) ||
+      process.argv.some(tsxMarker) ||
+      !!process.env.TSX_TSCONFIG_PATH;
+    const preferSrc = runningUnderTsx || process.env.MEDIAMASTER_USE_SRC === "1";
+    if (fs.existsSync(dist) && !preferSrc) {
       return { cmd: process.execPath, args: [dist] };
     }
     const tsxCli = path.join(repoRoot, "node_modules", "tsx", "dist", "cli.mjs");

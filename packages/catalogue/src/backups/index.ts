@@ -17,10 +17,55 @@ export {
   ingestIosManifestIntoCatalog,
   iosHitsToDiscoverEntries,
   iosCategoryAvailability,
+  healSkippedIosBackupFiles,
   type IosMediaHit,
   type PhoneBrowserCategory,
 } from "./ios.js";
-export { listLegacyIosMedia } from "./iosLegacy.js";
+export {
+  listLegacyIosMedia,
+  resolveLegacyMbdbFile,
+  resolveLegacyBlobPath,
+} from "./iosLegacy.js";
+export { iosBackupIsEncrypted, readIosDeviceName } from "./iosPlist.js";
+export { textFromAttributedBody } from "./attributedBody.js";
+export {
+  unlockIosKeybag,
+  decryptIosBlobToCache,
+  parseEncryptionKeyBlob,
+  aesUnwrap,
+  aesWrap,
+} from "./iosKeybag.js";
+export {
+  resolveIosDbDecrypted,
+  encryptedIosNeedsUnlock,
+  type IosDecryptContext,
+} from "./iosDecrypt.js";
+export {
+  listPhoneCategory,
+  listChatMessages,
+  listChatMedia,
+  getPhoneContact,
+  getPhoneNote,
+  getPhoneCalendarEvent,
+  resolveIosDb,
+  resolveMessageOrigin,
+  type MessageOrigin,
+  type PhoneListItem,
+  type PhoneMessage,
+  type PhoneChatMessagesResult,
+  type PhoneChatMediaItem,
+  type PhoneChatMediaResult,
+  type PhoneContactDetail,
+  type PhoneContactField,
+  type PhoneContactMediaItem,
+  type PhoneNoteDetail,
+  type PhoneCalendarDetail,
+} from "./phoneData.js";
+export {
+  decodeAppleNoteData,
+  appleNoteToHtml,
+  plainOrMarkdownToHtml,
+} from "./appleNotes.js";
 export {
   classifyAndroidMediaPath,
   classifyIosMediaSource,

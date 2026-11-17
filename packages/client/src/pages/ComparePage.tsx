@@ -58,7 +58,8 @@ export function ComparePage() {
 
   if (ids.length < 2) {
     return (
-      <div className="panel">
+      <div className="empty-state">
+        <h2>Compare</h2>
         <p>Select at least two photos to compare.</p>
         <Link className="btn" to="/browse">
           Back to browse
@@ -71,30 +72,34 @@ export function ComparePage() {
 
   return (
     <div className="compare-page" role="dialog" aria-label="Compare photos">
-      <div className="toolbar">
-        <strong>Compare</strong>
-        <span style={{ color: "var(--muted)" }}>
-          Focus pane {focus + 1}/{panes.length} · zoom {scale.toFixed(1)}x · ←/→ swap · Esc back
-        </span>
-        <button type="button" className="btn" onClick={() => setScale((s) => Math.min(8, s * 1.2))}>
-          Zoom in
-        </button>
-        <button type="button" className="btn" onClick={() => setScale((s) => Math.max(0.2, s / 1.2))}>
-          Zoom out
-        </button>
-        <button
-          type="button"
-          className="btn"
-          onClick={() => {
-            setScale(1);
-            setOffset({ x: 0, y: 0 });
-          }}
-        >
-          Reset
-        </button>
-        <button type="button" className="btn" onClick={() => navigate(-1)}>
-          Close
-        </button>
+      <div className="page-header">
+        <div className="page-header-main">
+          <h1 className="page-title">Compare</h1>
+          <p className="page-sub">
+            Focus pane {focus + 1}/{panes.length} · zoom {scale.toFixed(1)}x · ←/→ swap · Esc back
+          </p>
+        </div>
+        <div className="page-header-actions">
+          <button type="button" className="btn" onClick={() => setScale((s) => Math.min(8, s * 1.2))}>
+            Zoom in
+          </button>
+          <button type="button" className="btn" onClick={() => setScale((s) => Math.max(0.2, s / 1.2))}>
+            Zoom out
+          </button>
+          <button
+            type="button"
+            className="btn"
+            onClick={() => {
+              setScale(1);
+              setOffset({ x: 0, y: 0 });
+            }}
+          >
+            Reset
+          </button>
+          <button type="button" className="btn" onClick={() => navigate(-1)}>
+            Close
+          </button>
+        </div>
       </div>
       <div
         className="compare-grid"

@@ -34,3 +34,4 @@ secrets/
 deployment.sqlite*
 
 fixtures/**/Uploads/
+.tmp-phone-fixtures/

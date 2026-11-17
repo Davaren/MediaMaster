@@ -30,6 +30,16 @@ function send(res: http.ServerResponse, status: number, body: unknown): void {
   res.end(data);
 }
 
+/** Path segments may still be percent-encoded (e.g. chat id m%3A41). */
+function pathSegment(raw: string | undefined): string {
+  if (!raw) return "";
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
 export function createCatalogueServer(
   service: CatalogService,
   token: string,
@@ -86,6 +96,9 @@ export function createCatalogueServer(
           action?: string;
           name?: string;
           id?: string;
+          sourceId?: string;
+          targetId?: string;
+          faceId?: string;
         };
         if (!body.profileId) {
           send(res, 400, apiError("invalid", "profileId required"));
@@ -107,6 +120,38 @@ export function createCatalogueServer(
         if (body.action === "delete" && body.id) {
           service.deletePerson(body.profileId, body.id);
           send(res, 200, { ok: true });
+          return;
+        }
+        if (body.action === "deleteUnnamed") {
+          send(res, 200, service.deleteUnnamedPeople(body.profileId));
+          return;
+        }
+        if (body.action === "merge" && body.sourceId && body.targetId) {
+          try {
+            service.mergePeople(body.profileId, body.sourceId, body.targetId);
+            send(res, 200, { ok: true });
+          } catch (e) {
+            const errCode = (e as { code?: string }).code;
+            send(
+              res,
+              errCode === "not_found" ? 404 : 400,
+              apiError(errCode === "not_found" ? "not_found" : "invalid", e instanceof Error ? e.message : "merge failed"),
+            );
+          }
+          return;
+        }
+        if (body.action === "setAvatar" && body.id && body.faceId) {
+          try {
+            await service.setPersonThumbnailFace(body.profileId, body.id, body.faceId);
+            send(res, 200, { ok: true });
+          } catch (e) {
+            const errCode = (e as { code?: string }).code;
+            send(
+              res,
+              errCode === "not_found" ? 404 : 400,
+              apiError(errCode === "not_found" ? "not_found" : "invalid", e instanceof Error ? e.message : "set avatar failed"),
+            );
+          }
           return;
         }
         send(res, 400, apiError("invalid", "unknown people action"));
@@ -187,16 +232,22 @@ export function createCatalogueServer(
           profileId?: string;
           filter?: Record<string, unknown>;
           restriction?: string;
+          knownRevision?: number;
         };
         if (!body.catalogIds || !body.profileId) {
           send(res, 400, apiError("invalid", "catalogIds and profileId required"));
           return;
         }
+        const knownRevision =
+          typeof body.knownRevision === "number" && Number.isFinite(body.knownRevision)
+            ? body.knownRevision
+            : undefined;
         const result = service.query(
           body.catalogIds,
           body.profileId,
           (body.filter ?? {}) as never,
           (body.restriction as never) ?? "block_nsfw",
+          knownRevision,
         );
         send(res, 200, result);
         return;
@@ -224,17 +275,29 @@ export function createCatalogueServer(
         const fileId = pathname.split("/")[2];
         const catalogId = url.searchParams.get("catalogId") || "";
         const profileId = url.searchParams.get("profileId") || "";
+        const restriction = (url.searchParams.get("restriction") || "block_nsfw") as never;
         const variant = (url.searchParams.get("variant") || "original") as
           | "original"
           | "thumb"
           | "preview"
           | "edited";
+        if (profileId && catalogId && fileId) {
+          const allowed = service.getFile(catalogId, profileId, fileId, restriction);
+          if (!allowed) {
+            send(res, 404, apiError("not_found", "Media not found"));
+            return;
+          }
+        }
         let media =
           variant === "edited" && profileId
             ? await service.resolveEditedMedia(catalogId, profileId, fileId)
-            : service.resolveMediaPath(catalogId, fileId, variant === "edited" ? "original" : variant);
+            : await service.resolveMediaPath(
+                catalogId,
+                fileId,
+                variant === "edited" ? "original" : variant,
+              );
         if (!media && variant === "edited") {
-          media = service.resolveMediaPath(catalogId, fileId, "original");
+          media = await service.resolveMediaPath(catalogId, fileId, "original");
         }
         if (!media) {
           send(res, 404, apiError("not_found", "Media not found"));
@@ -571,6 +634,84 @@ export function createCatalogueServer(
         return;
       }
 
+      if (req.method === "POST" && pathname === "/analysis/ingest") {
+        const body = (await readJson(req)) as {
+          catalogId?: string;
+          profileId?: string;
+          fileId?: string;
+          force?: boolean;
+          writeCaption?: boolean;
+          writeTags?: boolean;
+          caption?: string;
+          tags?: Array<{ tag: string; confidence?: number }>;
+          nsfwScore?: number;
+          nsfwReason?: string;
+          nsfwFlagged?: boolean;
+          clearAutoNsfw?: boolean;
+          nsfwThreshold?: number;
+        };
+        if (!body.catalogId || !body.profileId || !body.fileId) {
+          send(res, 400, apiError("invalid", "catalogId, profileId, and fileId required"));
+          return;
+        }
+        send(res, 200, service.ingestAnalysis(body as Parameters<typeof service.ingestAnalysis>[0]));
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/tags/accept") {
+        const body = (await readJson(req)) as { profileId?: string; fileId?: string; tag?: string };
+        if (!body.profileId || !body.fileId || !body.tag) {
+          send(res, 400, apiError("invalid", "profileId, fileId, and tag required"));
+          return;
+        }
+        service.acceptSceneTag(body.profileId, body.fileId, body.tag);
+        send(res, 200, { ok: true });
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/tags/dismiss") {
+        const body = (await readJson(req)) as {
+          profileId?: string;
+          fileId?: string;
+          tag?: string;
+          catalogId?: string;
+        };
+        if (!body.profileId || !body.fileId || !body.tag) {
+          send(res, 400, apiError("invalid", "profileId, fileId, and tag required"));
+          return;
+        }
+        service.dismissSceneTag(body.profileId, body.fileId, body.tag, body.catalogId);
+        send(res, 200, { ok: true });
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/nsfw/mark-safe") {
+        const body = (await readJson(req)) as {
+          profileId?: string;
+          fileId?: string;
+          catalogId?: string;
+        };
+        if (!body.profileId || !body.fileId) {
+          send(res, 400, apiError("invalid", "profileId and fileId required"));
+          return;
+        }
+        service.markNsfwSafe(body.profileId, body.fileId, body.catalogId);
+        send(res, 200, { ok: true });
+        return;
+      }
+
+      if (req.method === "GET" && pathname === "/tags/suggested") {
+        const profileId = url.searchParams.get("profileId") || "";
+        send(res, 200, { tags: service.listSuggestedTags(profileId) });
+        return;
+      }
+
+      if (req.method === "GET" && pathname === "/review/badge") {
+        const profileId = url.searchParams.get("profileId") || "";
+        send(res, 200, service.reviewBadgeCounts(profileId));
+        return;
+      }
+
       // Trash
       if (req.method === "POST" && pathname === "/trash") {
         const body = (await readJson(req)) as {
@@ -708,12 +849,17 @@ export function createCatalogueServer(
           profileId?: string;
           catalogId?: string;
           mode?: "overwrite" | "alongside" | "download";
+          format?: "jpeg" | "png" | "webp";
+          quality?: number;
         };
         if (!body.profileId || !body.catalogId || !body.mode) {
           send(res, 400, apiError("invalid", "profileId, catalogId, mode required"));
           return;
         }
-        const result = await service.exportEdit(body.profileId, body.catalogId, fileId, body.mode);
+        const result = await service.exportEdit(body.profileId, body.catalogId, fileId, body.mode, {
+          format: body.format,
+          quality: body.quality,
+        });
         send(res, 200, result);
         return;
       }
@@ -910,10 +1056,25 @@ export function createCatalogueServer(
         }
         const paths: Record<string, string | null> = {};
         for (const fileId of body.fileIds) {
-          const media = service.resolveMediaPath(body.catalogId, fileId, "original");
+          const media = await service.resolveMediaPath(body.catalogId, fileId, "original");
           paths[fileId] = media?.path ?? null;
         }
         send(res, 200, { paths });
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/files/list-photos") {
+        const body = (await readJson(req)) as {
+          catalogId?: string;
+          force?: boolean;
+        };
+        if (!body.catalogId) {
+          send(res, 400, apiError("invalid", "catalogId required"));
+          return;
+        }
+        send(res, 200, {
+          fileIds: service.listPhotoIdsForScan(body.catalogId, { force: !!body.force }),
+        });
         return;
       }
 
@@ -921,6 +1082,7 @@ export function createCatalogueServer(
         const body = (await readJson(req)) as {
           catalogId?: string;
           profileId?: string;
+          force?: boolean;
           faces?: Array<{
             id?: string;
             fileId: string;
@@ -929,6 +1091,8 @@ export function createCatalogueServer(
             w: number;
             h: number;
             tier?: string;
+            source?: string;
+            embeddingBase64?: string | null;
           }>;
         };
         if (!body.catalogId || !body.profileId) {
@@ -940,7 +1104,33 @@ export function createCatalogueServer(
             body.catalogId,
             body.profileId,
             body.faces || [],
+            { force: !!body.force },
           ),
+        });
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/faces/cluster") {
+        const body = (await readJson(req)) as {
+          profileId?: string;
+          catalogId?: string;
+          preset?: "strict" | "balanced" | "lenient" | "custom";
+          previewOnly?: boolean;
+          autoAssign?: boolean;
+          thresholds?: { cluster: number; match: number; margin: number };
+        };
+        if (!body.profileId) {
+          send(res, 400, apiError("invalid", "profileId required"));
+          return;
+        }
+        send(res, 200, {
+          result: service.clusterFaces(body.profileId, {
+            catalogId: body.catalogId,
+            preset: body.preset,
+            thresholds: body.thresholds,
+            previewOnly: !!body.previewOnly,
+            autoAssign: !!body.autoAssign,
+          }),
         });
         return;
       }
@@ -978,6 +1168,112 @@ export function createCatalogueServer(
           return;
         }
         service.rejectFacePerson(body.profileId, body.faceId, body.personId);
+        send(res, 200, { ok: true });
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/faces/unassign") {
+        const body = (await readJson(req)) as { profileId?: string; faceId?: string };
+        if (!body.profileId || !body.faceId) {
+          send(res, 400, apiError("invalid", "profileId and faceId required"));
+          return;
+        }
+        service.unassignFacePerson(body.profileId, body.faceId);
+        send(res, 200, { ok: true });
+        return;
+      }
+
+      if (req.method === "GET" && pathname.match(/^\/faces\/[^/]+\/matches$/)) {
+        const faceId = decodeURIComponent(pathname.split("/")[2] ?? "");
+        const profileId = url.searchParams.get("profileId");
+        if (!profileId || !faceId) {
+          send(res, 400, apiError("invalid", "profileId and faceId required"));
+          return;
+        }
+        const matches = service.faceMatchSuggestions(profileId, faceId);
+        send(res, 200, { matches });
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/faces/manual") {
+        const body = (await readJson(req)) as {
+          catalogId?: string;
+          profileId?: string;
+          fileId?: string;
+          x?: number;
+          y?: number;
+          w?: number;
+          h?: number;
+          personId?: string | null;
+          embeddingBase64?: string | null;
+        };
+        if (
+          !body.catalogId ||
+          !body.profileId ||
+          !body.fileId ||
+          body.x == null ||
+          body.y == null ||
+          body.w == null ||
+          body.h == null
+        ) {
+          send(res, 400, apiError("invalid", "catalogId, profileId, fileId, and box required"));
+          return;
+        }
+        const created = service.createManualFace(body.catalogId, body.profileId, {
+          fileId: body.fileId,
+          x: body.x,
+          y: body.y,
+          w: body.w,
+          h: body.h,
+          personId: body.personId,
+          embeddingBase64: body.embeddingBase64,
+        });
+        send(res, 200, created);
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/faces/delete-manual") {
+        const body = (await readJson(req)) as {
+          catalogId?: string;
+          profileId?: string;
+          faceId?: string;
+        };
+        if (!body.catalogId || !body.profileId || !body.faceId) {
+          send(res, 400, apiError("invalid", "catalogId, profileId, and faceId required"));
+          return;
+        }
+        try {
+          service.deleteManualFace(body.catalogId, body.profileId, body.faceId);
+          send(res, 200, { ok: true });
+        } catch (e) {
+          const errCode = (e as { code?: string }).code;
+          send(
+            res,
+            errCode === "not_found" ? 404 : 400,
+            apiError(errCode === "not_found" ? "not_found" : "invalid", e instanceof Error ? e.message : "delete failed"),
+          );
+        }
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/faces/reviewed") {
+        const body = (await readJson(req)) as { profileId?: string; faceId?: string };
+        if (!body.profileId || !body.faceId) {
+          send(res, 400, apiError("invalid", "profileId and faceId required"));
+          return;
+        }
+        service.markFaceReviewed(body.profileId, body.faceId);
+        send(res, 200, { ok: true });
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/faces/include-back") {
+        const body = (await readJson(req)) as { profileId?: string; faceId?: string };
+        if (!body.profileId || !body.faceId) {
+          send(res, 400, apiError("invalid", "profileId and faceId required"));
+          return;
+        }
+        service.includeFaceBack(body.profileId, body.faceId);
         send(res, 200, { ok: true });
         return;
       }
@@ -1187,13 +1483,101 @@ export function createCatalogueServer(
       if (req.method === "GET" && pathname.match(/^\/catalogs\/[^/]+\/phone-browser$/)) {
         const catalogId = pathname.split("/")[2];
         try {
-          send(res, 200, service.phoneBrowserForCatalog(catalogId));
+          send(
+            res,
+            200,
+            service.phoneBrowserForCatalog(catalogId, {
+              profileId: url.searchParams.get("profileId") || undefined,
+              locationId: url.searchParams.get("locationId") || undefined,
+            }),
+          );
         } catch (e) {
           const code = (e as Error & { code?: string }).code;
           send(
             res,
             code === "not_found" ? 404 : 400,
             apiError(code === "not_found" ? "not_found" : "invalid", e instanceof Error ? e.message : "phone browser failed"),
+          );
+        }
+        return;
+      }
+
+      if (req.method === "GET" && pathname.match(/^\/catalogs\/[^/]+\/phone\/contacts\/[^/]+$/)) {
+        const parts = pathname.split("/");
+        const catalogId = parts[2];
+        const contactId = pathSegment(parts[5]);
+        try {
+          send(
+            res,
+            200,
+            service.phoneContactDetail(catalogId, contactId, {
+              profileId: url.searchParams.get("profileId") || undefined,
+              locationId: url.searchParams.get("locationId") || undefined,
+            }),
+          );
+        } catch (e) {
+          const code = (e as Error & { code?: string }).code;
+          send(
+            res,
+            code === "not_found" ? 404 : 400,
+            apiError(
+              code === "not_found" ? "not_found" : "invalid",
+              e instanceof Error ? e.message : "contact detail failed",
+            ),
+          );
+        }
+        return;
+      }
+
+      if (req.method === "GET" && pathname.match(/^\/catalogs\/[^/]+\/phone\/notes\/[^/]+$/)) {
+        const parts = pathname.split("/");
+        const catalogId = parts[2];
+        const noteId = pathSegment(parts[5]);
+        try {
+          send(
+            res,
+            200,
+            service.phoneNoteDetail(catalogId, noteId, {
+              profileId: url.searchParams.get("profileId") || undefined,
+              locationId: url.searchParams.get("locationId") || undefined,
+            }),
+          );
+        } catch (e) {
+          const code = (e as Error & { code?: string }).code;
+          send(
+            res,
+            code === "not_found" ? 404 : 400,
+            apiError(
+              code === "not_found" ? "not_found" : "invalid",
+              e instanceof Error ? e.message : "note detail failed",
+            ),
+          );
+        }
+        return;
+      }
+
+      if (req.method === "GET" && pathname.match(/^\/catalogs\/[^/]+\/phone\/calendar\/[^/]+$/)) {
+        const parts = pathname.split("/");
+        const catalogId = parts[2];
+        const eventId = pathSegment(parts[5]);
+        try {
+          send(
+            res,
+            200,
+            service.phoneCalendarDetail(catalogId, eventId, {
+              profileId: url.searchParams.get("profileId") || undefined,
+              locationId: url.searchParams.get("locationId") || undefined,
+            }),
+          );
+        } catch (e) {
+          const code = (e as Error & { code?: string }).code;
+          send(
+            res,
+            code === "not_found" ? 404 : 400,
+            apiError(
+              code === "not_found" ? "not_found" : "invalid",
+              e instanceof Error ? e.message : "calendar detail failed",
+            ),
           );
         }
         return;
@@ -1216,7 +1600,15 @@ export function createCatalogueServer(
           | "camera";
         try {
           send(res, 200, {
-            items: service.phoneCategoryList(catalogId, category, url.searchParams.get("search") || undefined),
+            items: service.phoneCategoryList(
+              catalogId,
+              category,
+              url.searchParams.get("search") || undefined,
+              {
+                profileId: url.searchParams.get("profileId") || undefined,
+                locationId: url.searchParams.get("locationId") || undefined,
+              },
+            ),
           });
         } catch (e) {
           const code = (e as Error & { code?: string }).code;
@@ -1229,17 +1621,73 @@ export function createCatalogueServer(
         return;
       }
 
+      if (req.method === "GET" && pathname.match(/^\/catalogs\/[^/]+\/phone\/messages\/resolve$/)) {
+        const catalogId = pathname.split("/")[2];
+        const fileId = url.searchParams.get("fileId") || "";
+        if (!fileId) {
+          send(res, 400, apiError("invalid", "fileId required"));
+          return;
+        }
+        try {
+          const origin = service.phoneResolveMessageOrigin(catalogId, fileId, {
+            profileId: url.searchParams.get("profileId") || undefined,
+            locationId: url.searchParams.get("locationId") || undefined,
+          });
+          if (!origin) {
+            send(res, 404, apiError("not_found", "Message origin not found"));
+            return;
+          }
+          send(res, 200, origin);
+        } catch (e) {
+          const code = (e as Error & { code?: string }).code;
+          send(
+            res,
+            code === "not_found" ? 404 : 400,
+            apiError(
+              code === "not_found" ? "not_found" : "invalid",
+              e instanceof Error ? e.message : "resolve failed",
+            ),
+          );
+        }
+        return;
+      }
+
+      if (req.method === "GET" && pathname.match(/^\/catalogs\/[^/]+\/phone\/messages\/chats\/[^/]+\/media$/)) {
+        const parts = pathname.split("/");
+        const catalogId = parts[2];
+        const chatId = pathSegment(parts[6]);
+        try {
+          const result = service.phoneChatMedia(catalogId, chatId, {
+            profileId: url.searchParams.get("profileId") || undefined,
+            locationId: url.searchParams.get("locationId") || undefined,
+          });
+          send(res, 200, result);
+        } catch (e) {
+          const code = (e as Error & { code?: string }).code;
+          send(
+            res,
+            code === "not_found" ? 404 : 400,
+            apiError(code === "not_found" ? "not_found" : "invalid", e instanceof Error ? e.message : "chat media failed"),
+          );
+        }
+        return;
+      }
+
       if (req.method === "GET" && pathname.match(/^\/catalogs\/[^/]+\/phone\/messages\/chats\/[^/]+$/)) {
         const parts = pathname.split("/");
         const catalogId = parts[2];
-        const chatId = parts[6];
+        const chatId = pathSegment(parts[6]);
         try {
-          send(res, 200, {
-            items: service.phoneChatMessages(catalogId, chatId, {
-              beforeId: url.searchParams.get("beforeId") || undefined,
-              limit: url.searchParams.get("limit") ? Number(url.searchParams.get("limit")) : undefined,
-            }),
+          const result = service.phoneChatMessages(catalogId, chatId, {
+            beforeId: url.searchParams.get("beforeId") || undefined,
+            afterId: url.searchParams.get("afterId") || undefined,
+            aroundId: url.searchParams.get("aroundId") || undefined,
+            aroundFileId: url.searchParams.get("aroundFileId") || undefined,
+            limit: url.searchParams.get("limit") ? Number(url.searchParams.get("limit")) : undefined,
+            profileId: url.searchParams.get("profileId") || undefined,
+            locationId: url.searchParams.get("locationId") || undefined,
           });
+          send(res, 200, result);
         } catch (e) {
           const code = (e as Error & { code?: string }).code;
           send(
@@ -1256,7 +1704,12 @@ export function createCatalogueServer(
         const catalogId = parts[2];
         const app = parts[5] as "whatsapp" | "telegram";
         try {
-          send(res, 200, { items: service.phoneAppChats(catalogId, app) });
+          send(res, 200, {
+            items: service.phoneAppChats(catalogId, app, {
+              profileId: url.searchParams.get("profileId") || undefined,
+              locationId: url.searchParams.get("locationId") || undefined,
+            }),
+          });
         } catch (e) {
           const code = (e as Error & { code?: string }).code;
           send(
@@ -1320,6 +1773,23 @@ export function createCatalogueServer(
         );
         return;
       }
+      if (req.method === "POST" && pathname === "/export/merge-backups") {
+        const body = (await readJson(req)) as {
+          catalogIds?: string[];
+          outDir?: string;
+        };
+        if (!body.catalogIds?.length || body.catalogIds.length < 2 || !body.outDir) {
+          send(res, 400, apiError("invalid", "catalogIds (≥2) and outDir required"));
+          return;
+        }
+        try {
+          send(res, 200, service.mergeBackupExport(body.catalogIds, body.outDir));
+        } catch (e) {
+          const err = e as { message?: string };
+          send(res, 400, apiError("invalid", err.message || "Merge failed"));
+        }
+        return;
+      }
 
       // Detail with restriction
       if (req.method === "GET" && pathname.startsWith("/items/") && pathname.endsWith("/detail")) {
@@ -1333,6 +1803,198 @@ export function createCatalogueServer(
           return;
         }
         send(res, 200, item);
+        return;
+      }
+
+      if (req.method === "GET" && pathname.match(/^\/items\/[^/]+\/faces$/)) {
+        const fileId = pathname.split("/")[2];
+        const profileId = url.searchParams.get("profileId") || "";
+        if (!profileId) {
+          send(res, 400, apiError("invalid", "profileId required"));
+          return;
+        }
+        send(res, 200, { faces: service.facesForFile(profileId, fileId) });
+        return;
+      }
+
+      if (req.method === "GET" && pathname.match(/^\/items\/[^/]+\/person-tags$/)) {
+        const fileId = pathname.split("/")[2];
+        const profileId = url.searchParams.get("profileId") || "";
+        if (!profileId) {
+          send(res, 400, apiError("invalid", "profileId required"));
+          return;
+        }
+        send(res, 200, { people: service.listPersonTagsForFile(profileId, fileId) });
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/person-tags") {
+        const body = (await readJson(req)) as {
+          profileId?: string;
+          fileId?: string;
+          personId?: string;
+          action?: "tag" | "untag";
+        };
+        if (!body.profileId || !body.fileId || !body.personId) {
+          send(res, 400, apiError("invalid", "profileId, fileId, and personId required"));
+          return;
+        }
+        try {
+          if (body.action === "untag") {
+            service.untagPersonOnFile(body.profileId, body.fileId, body.personId);
+          } else {
+            service.tagPersonOnFile(body.profileId, body.fileId, body.personId);
+          }
+          send(res, 200, { ok: true });
+        } catch (e) {
+          const errCode = (e as { code?: string }).code;
+          send(
+            res,
+            errCode === "not_found" ? 404 : 400,
+            apiError(
+              errCode === "not_found" ? "not_found" : "invalid",
+              e instanceof Error ? e.message : "person tag failed",
+            ),
+          );
+        }
+        return;
+      }
+
+      if (req.method === "GET" && pathname.match(/^\/people\/[^/]+\/reference-photos$/)) {
+        const personId = pathname.split("/")[2];
+        const profileId = url.searchParams.get("profileId") || "";
+        const excludeFileId = url.searchParams.get("excludeFileId") || undefined;
+        if (!profileId) {
+          send(res, 400, apiError("invalid", "profileId required"));
+          return;
+        }
+        send(res, 200, {
+          photos: service.referencePhotosForPerson(profileId, personId, excludeFileId),
+        });
+        return;
+      }
+
+      if (req.method === "GET" && pathname.match(/^\/people\/[^/]+\/photos$/)) {
+        const personId = pathname.split("/")[2];
+        const profileId = url.searchParams.get("profileId") || "";
+        if (!profileId) {
+          send(res, 400, apiError("invalid", "profileId required"));
+          return;
+        }
+        const limit = Number(url.searchParams.get("limit") || "48");
+        const offset = Number(url.searchParams.get("offset") || "0");
+        const sortParam = url.searchParams.get("sort");
+        const sort = sortParam === "oldest" ? "oldest" : "newest";
+        send(res, 200, service.listPersonPhotos(profileId, personId, { limit, offset, sort }));
+        return;
+      }
+
+      if (req.method === "GET" && pathname.match(/^\/people\/[^/]+\/faces$/)) {
+        const personId = pathname.split("/")[2];
+        const profileId = url.searchParams.get("profileId") || "";
+        if (!profileId) {
+          send(res, 400, apiError("invalid", "profileId required"));
+          return;
+        }
+        try {
+          send(res, 200, service.listPersonFaces(profileId, personId));
+        } catch (e) {
+          const errCode = (e as { code?: string }).code;
+          send(
+            res,
+            errCode === "not_found" ? 404 : 400,
+            apiError(
+              errCode === "not_found" ? "not_found" : "invalid",
+              e instanceof Error ? e.message : "list faces failed",
+            ),
+          );
+        }
+        return;
+      }
+
+      if (req.method === "GET" && pathname.match(/^\/people\/[^/]+\/similar-faces$/)) {
+        const personId = pathname.split("/")[2];
+        const profileId = url.searchParams.get("profileId") || "";
+        if (!profileId) {
+          send(res, 400, apiError("invalid", "profileId required"));
+          return;
+        }
+        const limitRaw = Number(url.searchParams.get("limit") || 50);
+        try {
+          send(res, 200, {
+            faces: service.listSimilarFacesForPerson(profileId, personId, {
+              limit: Number.isFinite(limitRaw) ? limitRaw : 50,
+            }),
+          });
+        } catch (e) {
+          const errCode = (e as { code?: string }).code;
+          send(
+            res,
+            errCode === "not_found" ? 404 : 400,
+            apiError(
+              errCode === "not_found" ? "not_found" : "invalid",
+              e instanceof Error ? e.message : "similar faces failed",
+            ),
+          );
+        }
+        return;
+      }
+
+      if (req.method === "GET" && pathname.match(/^\/people\/[^/]+\/avatar$/)) {
+        const personId = pathname.split("/")[2];
+        const profileId = url.searchParams.get("profileId") || "";
+        if (!profileId) {
+          send(res, 400, apiError("invalid", "profileId required"));
+          return;
+        }
+        const buf = service.personAvatarJpeg(profileId, personId);
+        if (buf?.length) {
+          res.writeHead(200, {
+            "Content-Type": "image/jpeg",
+            "Content-Length": buf.length,
+            "Cache-Control": "private, max-age=3600",
+          });
+          res.end(buf);
+          return;
+        }
+        // Fall back to thumbnail face crop when durable file missing.
+        const people = service.listPeople(profileId);
+        const person = people.find((p) => p.id === personId);
+        const faceId = person?.thumbnailFaceId;
+        if (faceId) {
+          const crop = await service.faceCropPng(profileId, faceId);
+          if (crop) {
+            res.writeHead(200, {
+              "Content-Type": "image/jpeg",
+              "Content-Length": crop.buffer.length,
+              "Cache-Control": "private, max-age=3600",
+            });
+            res.end(crop.buffer);
+            return;
+          }
+        }
+        send(res, 404, apiError("not_found", "Person avatar not found"));
+        return;
+      }
+
+      if (req.method === "GET" && pathname.match(/^\/faces\/[^/]+\/crop$/)) {
+        const faceId = pathname.split("/")[2];
+        const profileId = url.searchParams.get("profileId") || "";
+        if (!profileId) {
+          send(res, 400, apiError("invalid", "profileId required"));
+          return;
+        }
+        const crop = await service.faceCropPng(profileId, faceId);
+        if (!crop) {
+          send(res, 404, apiError("not_found", "Face crop not found"));
+          return;
+        }
+        res.writeHead(200, {
+          "Content-Type": "image/jpeg",
+          "Content-Length": crop.buffer.length,
+          "Cache-Control": "private, max-age=3600",
+        });
+        res.end(crop.buffer);
         return;
       }
 

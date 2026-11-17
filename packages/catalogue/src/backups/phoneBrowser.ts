@@ -5,6 +5,9 @@ import type { CatalogDb } from "../db/catalog.js";
 import { findAndroidAb, type BackupKind } from "./detect.js";
 import { isAbEncrypted } from "./androidAb.js";
 import type { PhoneBrowserCategory } from "./ios.js";
+import { encryptedIosNeedsUnlock, resolveManifestDbPath, type IosDecryptContext } from "./iosDecrypt.js";
+import { resolveLegacyMbdbFile } from "./iosLegacy.js";
+import { iosBackupIsEncrypted } from "./iosPlist.js";
 import { resolveCatalogMediaRoot } from "./materialize.js";
 import { takeoutCategoryAvailability } from "./takeout.js";
 
@@ -50,6 +53,7 @@ export function phoneBrowserPayload(
   kind?: BackupKind,
   dataDir?: string,
   catalogId?: string,
+  decrypt?: IosDecryptContext | null,
 ): PhoneBrowserPayload {
   const counts = catalogDb
     ? countSources(catalogDb)
@@ -68,7 +72,16 @@ export function phoneBrowserPayload(
         )
       : rootPath;
 
-  const flags = detectCategoryFlags(rootPath, mediaRoot, kind, counts);
+  if (encryptedIosNeedsUnlock(rootPath, decrypt?.password)) {
+    const categories: PhoneCategoryStatus[] = CATEGORY_ORDER.map((id) => ({
+      id,
+      available: false,
+      reason: "Encrypted iPhone backup must be unlocked before browsing phone data",
+    }));
+    return { categories, counts };
+  }
+
+  const flags = detectCategoryFlags(rootPath, mediaRoot, kind, counts, decrypt);
   const categories: PhoneCategoryStatus[] = CATEGORY_ORDER.map((id) => {
     const available = !!flags[id];
     return {
@@ -97,6 +110,7 @@ function detectCategoryFlags(
   mediaRoot: string,
   kind: BackupKind | undefined,
   counts: { camera: number; messages: number; music: number },
+  decrypt?: IosDecryptContext | null,
 ): Record<PhoneBrowserCategory, boolean> {
   if (kind === "icloud_stub") {
     return emptyFlags();
@@ -126,19 +140,36 @@ function detectCategoryFlags(
   flags.music = counts.music > 0 || fileExistsUnder(mediaRoot, /music|\.mp3|\.m4a/i);
   flags.messages =
     counts.messages > 0 ||
-    openableDb(rootPath, mediaRoot, [/sms\.db$/i, /mmssms\.db$/i, /bugle.*\.db$/i]);
-  flags.contacts = openableDb(rootPath, mediaRoot, [
-    /AddressBook\.sqlitedb$/i,
-    /contacts2?\.db$/i,
-  ]);
-  flags.calendar = openableDb(rootPath, mediaRoot, [/Calendar\.sqlitedb$/i, /calendar\.db$/i]);
-  flags.notes = openableDb(rootPath, mediaRoot, [/NoteStore\.sqlite$/i, /notes/i, /keep/i]);
-  flags.email = openableDb(rootPath, mediaRoot, [/EnvelopeIndex$/i, /mail/i, /gmail/i]);
-  flags.calls = openableDb(rootPath, mediaRoot, [/CallHistory\.storedata$/i, /calllog/i, /calls/i]);
-  flags.voicemail = openableDb(rootPath, mediaRoot, [/voicemail/i]);
-  flags.web = openableDb(rootPath, mediaRoot, [/History\.db$/i, /browser/i, /chrome/i]);
+    openableDb(rootPath, mediaRoot, [/sms\.db$/i, /chat\.db$/i, /mmssms\.db$/i, /bugle.*\.db$/i], decrypt);
+  flags.contacts = openableDb(
+    rootPath,
+    mediaRoot,
+    [/AddressBook\.sqlitedb$/i, /contacts2?\.db$/i],
+    decrypt,
+  );
+  flags.calendar = openableDb(
+    rootPath,
+    mediaRoot,
+    [/Calendar\.sqlitedb$/i, /calendar\.db$/i],
+    decrypt,
+  );
+  flags.notes = openableDb(rootPath, mediaRoot, [/NoteStore\.sqlite$/i, /notes/i, /keep/i], decrypt);
+  flags.email = openableDb(rootPath, mediaRoot, [/EnvelopeIndex$/i, /mail/i, /gmail/i], decrypt);
+  flags.calls = openableDb(
+    rootPath,
+    mediaRoot,
+    [/CallHistory\.storedata$/i, /calllog/i, /calls\.db$/i],
+    decrypt,
+  );
+  flags.voicemail = openableDb(rootPath, mediaRoot, [/voicemail/i], decrypt);
+  flags.web = openableDb(
+    rootPath,
+    mediaRoot,
+    [/History\.db$/i, /browser/i, /chrome/i],
+    decrypt,
+  );
   flags.apps =
-    openableDb(rootPath, mediaRoot, [/ChatStorage\.sqlite$/i, /msgstore\.db$/i]) ||
+    openableDb(rootPath, mediaRoot, [/ChatStorage\.sqlite$/i, /msgstore\.db$/i], decrypt) ||
     dirExists(mediaRoot, "apps") ||
     dirExists(mediaRoot, "AppDomain");
   return flags;
@@ -191,42 +222,73 @@ function fileExistsUnder(root: string, re: RegExp, depth = 4): boolean {
   return false;
 }
 
-function openableDb(backupRoot: string, mediaRoot: string, patterns: RegExp[]): boolean {
+function openableDb(
+  backupRoot: string,
+  mediaRoot: string,
+  patterns: RegExp[],
+  decrypt?: IosDecryptContext | null,
+): boolean {
   for (const root of [backupRoot, mediaRoot]) {
     if (findDbFile(root, patterns)) return true;
   }
-  // iOS: resolve via Manifest.db
-  const manifest = path.join(backupRoot, "Manifest.db");
-  if (!fs.existsSync(manifest)) return false;
-  try {
-    const db = new Database(manifest, { readonly: true, fileMustExist: true });
+  // iOS modern: resolve via Manifest.db (possibly decrypted)
+  const manifest =
+    decrypt && iosBackupIsEncrypted(backupRoot)
+      ? resolveManifestDbPath(decrypt, backupRoot)
+      : path.join(backupRoot, "Manifest.db");
+  if (manifest && fs.existsSync(manifest)) {
     try {
-      for (const re of patterns) {
-        const rows = db
-          .prepare(`SELECT fileID, relativePath FROM Files WHERE relativePath IS NOT NULL LIMIT 2000`)
-          .all() as Array<{ fileID: string; relativePath: string }>;
-        for (const row of rows) {
-          if (re.test(row.relativePath) || re.test(path.basename(row.relativePath))) {
-            const disk = path.join(backupRoot, row.fileID.slice(0, 2), row.fileID);
-            if (fs.existsSync(disk)) {
-              try {
-                const probe = new Database(disk, { readonly: true, fileMustExist: true });
-                probe.close();
-                return true;
-              } catch {
-                /* not sqlite or locked */
+      const db = new Database(manifest, { readonly: true, fileMustExist: true });
+      try {
+        for (const re of patterns) {
+          const rows = db
+            .prepare(`SELECT fileID, relativePath FROM Files WHERE relativePath IS NOT NULL LIMIT 2000`)
+            .all() as Array<{ fileID: string; relativePath: string }>;
+          for (const row of rows) {
+            if (re.test(row.relativePath) || re.test(path.basename(row.relativePath))) {
+              const candidates = [
+                path.join(backupRoot, row.fileID.slice(0, 2), row.fileID),
+                path.join(backupRoot, row.fileID),
+              ];
+              for (const disk of candidates) {
+                if (!fs.existsSync(disk)) continue;
+                try {
+                  const probe = new Database(disk, { readonly: true, fileMustExist: true });
+                  probe.close();
+                  return true;
+                } catch {
+                  /* encrypted or not sqlite — treat as available when we can decrypt */
+                  if (decrypt?.password && iosBackupIsEncrypted(backupRoot)) return true;
+                }
               }
             }
           }
         }
+      } finally {
+        db.close();
       }
-    } finally {
-      db.close();
+    } catch {
+      /* fall through to legacy mbdb */
     }
-  } catch {
-    return false;
+  }
+  // Legacy iTunes: hashed blobs via Manifest.mbdb
+  const likes = patterns.map((re) => `%${stripRegexAnchors(re.source)}%`);
+  for (const like of likes) {
+    const disk = resolveLegacyMbdbFile(backupRoot, [like]);
+    if (!disk) continue;
+    try {
+      const probe = new Database(disk, { readonly: true, fileMustExist: true });
+      probe.close();
+      return true;
+    } catch {
+      /* not sqlite */
+    }
   }
   return false;
+}
+
+function stripRegexAnchors(source: string): string {
+  return source.replace(/^\^/, "").replace(/\$$/, "").replace(/\\/g, "");
 }
 
 function findDbFile(root: string, patterns: RegExp[]): string | null {

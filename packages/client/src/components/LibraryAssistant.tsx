@@ -4,10 +4,14 @@ import type { AssistantChatResponse, QueryFilter } from "@mediamaster/shared/bro
 import { readAssistantCapabilities } from "@mediamaster/shared/browser";
 import { clientApi } from "../api";
 import { useAssistant, type AssistantTurn } from "../assistantSession";
+import { PreviewLightbox } from "./PreviewLightbox";
+import { isImagePreviewUrl, resolveGenerationReference } from "../resolveGenerationReference";
+import { useApp } from "../state";
 
 const EXAMPLES = [
   "Photos of Sarah",
   "Beach vacation photos",
+  "Edit the selected photo: make the sky dramatic",
   "Pictures with faces",
   "Videos from last year",
   "How many videos do I have?",
@@ -48,6 +52,9 @@ function filterPills(filter: QueryFilter): string[] {
   const pills: string[] = [];
   if (filter.kind && filter.kind !== "any") pills.push(filter.kind);
   if (filter.peopleAny?.length) pills.push(...filter.peopleAny.map((name) => `of ${name}`));
+  if (filter.personIds?.length) {
+    pills.push(filter.personIds.length === 1 ? "selected person" : `${filter.personIds.length} people`);
+  }
   if (filter.peopleExclude?.length) pills.push(...filter.peopleExclude.map((name) => `without ${name}`));
   if (filter.ratingMin != null) {
     pills.push(
@@ -84,6 +91,7 @@ export function LibraryAssistant({
 }) {
   const navigate = useNavigate();
   const session = useAssistant();
+  const { locations } = useApp();
   const [input, setInput] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [enabled, setEnabled] = useState(true);
@@ -91,10 +99,24 @@ export function LibraryAssistant({
   const [autoSpeak, setAutoSpeak] = useState(false);
   const [recentOpen, setRecentOpen] = useState(false);
   const [listening, setListening] = useState(false);
+  const [lightbox, setLightbox] = useState<{ url: string; title: string } | null>(null);
   const transcriptRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
-const startedGenerationIds = new Set<string>();
+  const filmstripRef = useRef<HTMLDivElement>(null);
+  const startedGenerationIds = useRef(new Set<string>()).current;
   const spoken = useRef(new Set<string>());
+
+  const contextSummary = useMemo(() => {
+    const parts: string[] = [];
+    if (session.currentLocation?.label) parts.push(session.currentLocation.label);
+    else if (locations.length) parts.push(`${locations.length} librar${locations.length === 1 ? "y" : "ies"}`);
+    if (session.selectedIds.length) {
+      parts.push(
+        `${session.selectedIds.length} selected`,
+      );
+    }
+    return parts.join(" · ");
+  }, [session.currentLocation, session.selectedIds.length, locations.length]);
 
   useEffect(() => {
     void clientApi
@@ -112,6 +134,15 @@ const startedGenerationIds = new Set<string>();
     const el = transcriptRef.current;
     if (el) el.scrollTop = el.scrollHeight;
   }, [session.turns, session.busy]);
+
+  useEffect(() => {
+    const strip = filmstripRef.current;
+    if (!strip || !session.focusedFrameId) return;
+    const focused = Array.from(strip.querySelectorAll<HTMLElement>("[data-frame-id]")).find(
+      (el) => el.dataset.frameId === session.focusedFrameId,
+    );
+    focused?.scrollIntoView({ inline: "nearest", block: "nearest", behavior: "smooth" });
+  }, [session.focusedFrameId, session.imageFrames.length]);
 
   useEffect(() => {
     if (!autoSpeak) return;
@@ -162,52 +193,115 @@ const startedGenerationIds = new Set<string>();
     });
   }
 
+  function rememberImagePreview(url: string | undefined, mode: "image" | "video") {
+    if (!url || mode !== "image" || !isImagePreviewUrl(url)) return;
+    session.pushGeneratedFrame(url);
+  }
+
   async function startGeneration(turn: AssistantTurn) {
     const generation = turn.generation;
     if (!generation) return;
-    if (generation.useLastGenerated && !session.lastGeneratedUrl) {
+    const isEnhanceOrSwap = generation.action === "enhance" || generation.action === "swap";
+    const resolved = isEnhanceOrSwap
+      ? { referenceImageDataUrl: undefined, referenceIds: undefined, error: undefined }
+      : resolveGenerationReference({
+          focusedFrame: session.focusedFrame,
+          useSelected: generation.useSelected,
+          useLastGenerated: generation.useLastGenerated,
+        });
+    if (resolved.error) {
       session.updateTurn(turn.id, {
-        generation: {
-          ...generation,
-          state: "error",
-          message: "Generate an image first, then ask to animate it.",
-        },
+        generation: { ...generation, state: "error", message: resolved.error },
+      });
+      return;
+    }
+    if (isEnhanceOrSwap && !generation.primaryFileId) {
+      session.updateTurn(turn.id, {
+        generation: { ...generation, state: "error", message: "Missing primary photo for enhance/swap." },
       });
       return;
     }
     session.updateTurn(turn.id, { generation: { ...generation, state: "running", progress: 0.05 } });
     try {
-      const started = await clientApi.generateMedia({
-        mode: generation.mode,
-        prompt: generation.prompt,
-        useLastGenerated: generation.useLastGenerated,
-      });
+      const started = await clientApi.generateMedia(
+        isEnhanceOrSwap
+          ? {
+              mode: generation.mode,
+              prompt: generation.prompt,
+              action: generation.action,
+              primaryFileId: generation.primaryFileId,
+              sources: generation.sources,
+              faceFileId: generation.faceFileId,
+              faceId: generation.faceId,
+            }
+          : {
+              mode: generation.mode,
+              prompt: generation.prompt,
+              useLastGenerated: generation.useLastGenerated,
+              referenceImageDataUrl: resolved.referenceImageDataUrl,
+              referenceIds: resolved.referenceIds,
+              size: generation.mode === "video" ? "1344x768" : "1024x1024",
+            },
+      );
       const taskId = started.task.id;
+      const previewUrl = (started.task as { previewUrl?: string }).previewUrl;
       session.updateTurn(turn.id, {
-        generation: { ...generation, state: "running", taskId, message: started.task.message },
+        generation: {
+          ...generation,
+          state: started.task.state === "done" ? "done" : started.task.state === "error" ? "error" : "running",
+          taskId,
+          message: started.task.message,
+          previewUrl,
+        },
       });
+      if (started.task.state === "done" || started.task.state === "error" || started.task.state === "cancelled") {
+        if (started.task.state === "done") rememberImagePreview(previewUrl, generation.mode);
+        return;
+      }
+      let misses = 0;
       const timer = window.setInterval(() => {
         void clientApi.tasks().then((payload) => {
           const job = payload.tasks.find((task) => task.id === taskId) as
             | (typeof payload.tasks)[number] & { previewUrl?: string }
             | undefined;
-          if (!job) return;
+          if (!job) {
+            // Job finished and aged out of the queue before we polled — avoid stuck "running".
+            misses += 1;
+            if (misses >= 3) {
+              window.clearInterval(timer);
+              session.updateTurn(turn.id, {
+                generation: {
+                  ...generation,
+                  taskId,
+                  state: "error",
+                  message: "Generation finished before status could be read. Try again.",
+                },
+              });
+            }
+            return;
+          }
+          misses = 0;
           session.updateTurn(turn.id, {
             generation: {
               ...generation,
               taskId,
-              state: job.state === "done" ? "done" : job.state === "error" || job.state === "cancelled" ? "error" : "running",
+              state:
+                job.state === "done"
+                  ? "done"
+                  : job.state === "error" || job.state === "cancelled"
+                    ? "error"
+                    : "running",
               progress: job.progress,
               message: job.message,
               previewUrl: job.previewUrl,
             },
           });
-          if (job.previewUrl) session.setLastGeneratedUrl(job.previewUrl);
+          if (job.state === "done") rememberImagePreview(job.previewUrl, generation.mode);
           if (job.state === "done" || job.state === "error" || job.state === "cancelled") {
             window.clearInterval(timer);
           }
         });
-      }, 800);
+      }, 500);
     } catch (e) {
       session.updateTurn(turn.id, {
         generation: {
@@ -228,7 +322,20 @@ const startedGenerationIds = new Set<string>();
     setInput("");
     if (inputRef.current) inputRef.current.style.height = "auto";
     try {
-      const result = await clientApi.assistantChat(q, session.selectedIds);
+      const result = await clientApi.assistantChat(q, session.selectedIds, {
+        locationId: session.currentLocation?.id,
+        locationLabel: session.currentLocation?.label,
+        libraries: locations.map((loc) => ({
+          id: loc.id,
+          label: loc.label,
+          kind: loc.kind,
+          fileCount: loc.fileCount,
+        })),
+        selectedMedia: session.selectedMedia,
+        hasImageTarget: Boolean(session.focusedFrame),
+        focusedMediaId:
+          session.focusedFrame?.kind === "library" ? session.focusedFrame.mediaId : undefined,
+      });
       pushResult(result);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Assistant failed");
@@ -306,6 +413,7 @@ const startedGenerationIds = new Set<string>();
   const shellClass = variant === "drawer" ? "assistant-shell assistant-shell--drawer" : "assistant-shell";
 
   return (
+    <>
     <div className={`assistant-panel ${variant === "drawer" ? "assistant-panel--drawer" : ""}`}>
       <div className={shellClass}>
         <header className="assistant-header">
@@ -317,9 +425,11 @@ const startedGenerationIds = new Set<string>();
               <div className="assistant-header-text">
                 <h1 className="assistant-title">Assistant</h1>
                 <p className="assistant-subtitle">
-                  {contextLabel
-                    ? contextLabel
-                    : "Search the library, confirm actions, and generate media. Ctrl+/ focuses this chat."}
+                  {contextSummary
+                    ? `${contextSummary} · Click a thumbnail to target it for edits, or × to remove it.`
+                    : contextLabel
+                      ? contextLabel
+                      : "Search the library, edit selected or generated photos, and generate media. Ctrl+/ focuses this chat."}
                 </p>
               </div>
             </div>
@@ -435,6 +545,22 @@ const startedGenerationIds = new Set<string>();
                           View {turn.resultCount ?? 0} {resultNoun(turn.filter, turn.resultCount ?? 0)}
                         </button>
                       </div>
+                    ) : turn.sampleIds?.length && turn.resultCount != null && !turn.filter ? (
+                      <div className="assistant-result-card">
+                        <div className="assistant-result-copy">
+                          <span className="assistant-result-count">
+                            {turn.resultCount} selected
+                          </span>
+                          <span className="assistant-result-hint">From your current Browse selection.</span>
+                        </div>
+                        <button
+                          type="button"
+                          className="btn primary assistant-result-btn"
+                          onClick={() => navigate("/browse")}
+                        >
+                          View in Browse
+                        </button>
+                      </div>
                     ) : null}
                     {turn.sampleIds?.length ? (
                       <div className="assistant-block--photo-strip">
@@ -471,15 +597,19 @@ const startedGenerationIds = new Set<string>();
                             onClick={() => {
                               const pending = turn.confirm;
                               if (!pending) return;
-                              void clientApi.assistantConfirm(pending.id).then((result) => {
-                                session.updateTurn(turn.id, {
-                                  confirm: {
-                                    ...pending,
-                                    state: result.ok ? "done" : "cancelled",
-                                    message: result.message,
-                                  },
+                              void clientApi
+                                .assistantConfirm(pending.id, {
+                                  locationId: session.currentLocation?.id,
+                                })
+                                .then((result) => {
+                                  session.updateTurn(turn.id, {
+                                    confirm: {
+                                      ...pending,
+                                      state: result.ok ? "done" : "cancelled",
+                                      message: result.message,
+                                    },
+                                  });
                                 });
-                              });
                             }}
                           >
                             Confirm
@@ -504,7 +634,14 @@ const startedGenerationIds = new Set<string>();
                     {turn.generation ? (
                       <div className="assistant-block--pending-generation">
                         <p className="assistant-pending-generation-label">
-                          {turn.generation.mode === "video" ? "Video" : "Image"} · {turn.generation.state}
+                          {turn.generation.useSelected
+                            ? turn.generation.mode === "video"
+                              ? "Animate selected"
+                              : "Edit selected"
+                            : turn.generation.mode === "video"
+                              ? "Video"
+                              : "Image"}{" "}
+                          · {turn.generation.state}
                         </p>
                         <div className="assistant-pending-generation-progress">
                           <div
@@ -516,24 +653,54 @@ const startedGenerationIds = new Set<string>();
                           <p className="generation-progress-status">{turn.generation.message}</p>
                         ) : null}
                         {turn.generation.previewUrl ? (
-                          <img className="assistant-generated-preview" src={turn.generation.previewUrl} alt="Generated preview" />
-                        ) : null}
-                        {turn.generation.state === "done" && turn.generation.previewUrl ? (
                           <button
                             type="button"
-                            className="btn primary"
+                            className="assistant-generated-preview"
+                            aria-label="View generated media full screen"
                             onClick={() =>
-                              void clientApi
-                                .saveGenerated({ url: turn.generation!.previewUrl!, prompt: turn.generation!.prompt })
-                                .then(() =>
-                                  session.updateTurn(turn.id, {
-                                    generation: { ...turn.generation!, state: "saved", message: "Saved. Import it from a library folder upload when you want it on disk." },
-                                  }),
-                                )
+                              setLightbox({
+                                url: turn.generation!.previewUrl!,
+                                title:
+                                  turn.generation!.mode === "video"
+                                    ? "Generated video"
+                                    : "Generated image",
+                              })
                             }
                           >
-                            Save
+                            {turn.generation.mode === "video" ||
+                            !isImagePreviewUrl(turn.generation.previewUrl) ? (
+                              <video src={turn.generation.previewUrl} muted playsInline />
+                            ) : (
+                              <img src={turn.generation.previewUrl} alt="" />
+                            )}
                           </button>
+                        ) : null}
+                        {turn.generation.state === "done" && turn.generation.previewUrl ? (
+                          <div className="assistant-generation-actions">
+                            <button
+                              type="button"
+                              className="btn primary"
+                              onClick={() =>
+                                void clientApi
+                                  .saveGenerated({
+                                    url: turn.generation!.previewUrl!,
+                                    prompt: turn.generation!.prompt,
+                                  })
+                                  .then(() =>
+                                    session.updateTurn(turn.id, {
+                                      generation: {
+                                        ...turn.generation!,
+                                        state: "saved",
+                                        message:
+                                          "Saved. Import it from a library folder upload when you want it on disk.",
+                                      },
+                                    }),
+                                  )
+                              }
+                            >
+                              Save
+                            </button>
+                          </div>
                         ) : null}
                         {turn.generation.taskId && turn.generation.state === "running" ? (
                           <button
@@ -565,6 +732,60 @@ const startedGenerationIds = new Set<string>();
             </div>
           </div>
         )}
+
+        {session.imageFrames.length > 0 ? (
+          <div
+            className="assistant-filmstrip"
+            role="listbox"
+            aria-label="Image context"
+            ref={filmstripRef}
+          >
+            {session.imageFrames.map((frame) => {
+              const focused = frame.id === session.focusedFrameId;
+              const src =
+                frame.kind === "library" ? clientApi.mediaUrl(frame.mediaId, "thumb") : frame.url;
+              const fullSrc =
+                frame.kind === "library"
+                  ? clientApi.mediaUrl(frame.mediaId, "preview")
+                  : frame.url;
+              const label =
+                frame.kind === "library" ? "Library photo" : "Generated image";
+              return (
+                <div
+                  key={frame.id}
+                  className={`assistant-filmstrip-item${focused ? " assistant-filmstrip-item--focused" : ""}`}
+                  role="option"
+                  aria-selected={focused}
+                  data-frame-id={frame.id}
+                >
+                  <button
+                    type="button"
+                    aria-pressed={focused}
+                    aria-label={focused ? `${label}, current target` : `Use ${label.toLowerCase()} as target`}
+                    className={`assistant-filmstrip-thumb${focused ? " assistant-filmstrip-thumb--focused" : ""}`}
+                    title="Click to target · Double-click to view full screen"
+                    onClick={() => session.focusImageFrame(frame.id)}
+                    onDoubleClick={() => setLightbox({ url: fullSrc, title: label })}
+                  >
+                    <img src={src} alt="" />
+                  </button>
+                  <button
+                    type="button"
+                    className="assistant-filmstrip-remove"
+                    aria-label={`Remove ${label.toLowerCase()} from selection`}
+                    title="Remove from selection"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      session.removeImageFrame(frame.id);
+                    }}
+                  >
+                    ×
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        ) : null}
 
         <form
           className="assistant-composer"
@@ -640,5 +861,13 @@ const startedGenerationIds = new Set<string>();
         </form>
       </div>
     </div>
+    {lightbox ? (
+      <PreviewLightbox
+        url={lightbox.url}
+        title={lightbox.title}
+        onClose={() => setLightbox(null)}
+      />
+    ) : null}
+    </>
   );
 }

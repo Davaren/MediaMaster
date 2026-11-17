@@ -2,6 +2,8 @@
  * Image / video generation against user-configured local or remote endpoints.
  */
 
+import { runComfyWorkflowGeneration } from "./comfy/index.js";
+
 export type ImageGenConfig = {
   provider: "comfyui" | "openai" | "xai";
   url: string;
@@ -12,6 +14,25 @@ export type ImageGenConfig = {
   negativePrompt?: string;
   size?: string;
   seed?: number;
+  workflowPreset?: string;
+  customWorkflowPath?: string;
+  nodeMapping?: Record<string, string>;
+  clipName?: string;
+  vaeName?: string;
+  clipVisionName?: string;
+  wanHighUnet?: string;
+  wanLowUnet?: string;
+  durationSeconds?: number;
+  inputImageFilename?: string;
+  referenceImageBytes?: Buffer;
+  referenceImageName?: string;
+  editReferenceImages?: Array<{ bytes: Buffer; filename?: string }>;
+  faceSwapTargetBytes?: Buffer;
+  faceSwapTargetName?: string;
+  faceSwapSourceBytes?: Buffer;
+  faceSwapSourceName?: string;
+  omitCheckpoint?: boolean;
+  onProgress?: (progress: number, message: string) => void;
 };
 
 export type VideoGenConfig = ImageGenConfig & {
@@ -23,7 +44,30 @@ export async function generateImage(cfg: ImageGenConfig): Promise<{ previewUrl?:
     return { message: "Configure an image generation URL in Settings." };
   }
   if (cfg.provider === "comfyui") {
-    return generateViaComfy(cfg, "image");
+    return runComfyWorkflowGeneration({
+      kind: "image",
+      baseUrl: cfg.url,
+      prompt: cfg.prompt,
+      negativePrompt: cfg.negativePrompt,
+      size: cfg.size,
+      seed: cfg.seed,
+      checkpoint: cfg.checkpoint || cfg.model,
+      workflowPreset: cfg.workflowPreset || cfg.model,
+      customWorkflowPath: cfg.customWorkflowPath,
+      nodeMapping: cfg.nodeMapping,
+      clipName: cfg.clipName,
+      vaeName: cfg.vaeName,
+      inputImageFilename: cfg.inputImageFilename,
+      referenceImageBytes: cfg.referenceImageBytes,
+      referenceImageName: cfg.referenceImageName,
+      editReferenceImages: cfg.editReferenceImages,
+      faceSwapTargetBytes: cfg.faceSwapTargetBytes,
+      faceSwapTargetName: cfg.faceSwapTargetName,
+      faceSwapSourceBytes: cfg.faceSwapSourceBytes,
+      faceSwapSourceName: cfg.faceSwapSourceName,
+      omitCheckpoint: cfg.omitCheckpoint,
+      onProgress: cfg.onProgress,
+    });
   }
   return generateViaOpenAiImages(cfg);
 }
@@ -33,12 +77,42 @@ export async function generateVideo(cfg: VideoGenConfig): Promise<{ previewUrl?:
     return { message: "Configure a video generation URL in Settings." };
   }
   if (cfg.provider === "comfyui") {
-    return generateViaComfy(cfg, "video");
+    return runComfyWorkflowGeneration({
+      kind: "video",
+      baseUrl: cfg.url,
+      prompt: cfg.prompt,
+      negativePrompt: cfg.negativePrompt,
+      size: cfg.size || "832x480",
+      seed: cfg.seed,
+      checkpoint: cfg.checkpoint || cfg.model,
+      referenceCheckpoint: cfg.referenceCheckpoint,
+      workflowPreset: cfg.workflowPreset || cfg.model || "minimax-h3",
+      customWorkflowPath: cfg.customWorkflowPath,
+      nodeMapping: cfg.nodeMapping,
+      clipName: cfg.clipName,
+      vaeName: cfg.vaeName,
+      clipVisionName: cfg.clipVisionName,
+      wanHighUnet: cfg.wanHighUnet,
+      wanLowUnet: cfg.wanLowUnet,
+      durationSeconds: cfg.durationSeconds,
+      inputImageFilename: cfg.inputImageFilename,
+      referenceImageBytes: cfg.referenceImageBytes,
+      referenceImageName: cfg.referenceImageName,
+      editReferenceImages: cfg.editReferenceImages,
+      faceSwapTargetBytes: cfg.faceSwapTargetBytes,
+      faceSwapTargetName: cfg.faceSwapTargetName,
+      faceSwapSourceBytes: cfg.faceSwapSourceBytes,
+      faceSwapSourceName: cfg.faceSwapSourceName,
+      omitCheckpoint: cfg.omitCheckpoint,
+      onProgress: cfg.onProgress,
+    });
   }
   if (cfg.provider === "xai") {
     return generateViaXaiVideo(cfg);
   }
-  return { message: "Video generation needs ComfyUI or an xAI endpoint." };
+  return {
+    message: "video_preset_unavailable: Video generation needs ComfyUI or an xAI endpoint.",
+  };
 }
 
 async function generateViaOpenAiImages(
@@ -114,112 +188,4 @@ async function generateViaXaiVideo(
   } catch (e) {
     return { message: e instanceof Error ? e.message : "Video generation failed" };
   }
-}
-
-/**
- * ComfyUI: verify the server, then queue a minimal graph when a checkpoint is set.
- * Without a checkpoint, reports that the endpoint is reachable for the configured model.
- */
-async function generateViaComfy(
-  cfg: ImageGenConfig,
-  kind: "image" | "video",
-): Promise<{ previewUrl?: string; message: string }> {
-  const base = cfg.url.replace(/\/$/, "");
-  try {
-    const health = await fetch(`${base}/system_stats`, {
-      signal: AbortSignal.timeout(5_000),
-    });
-    if (!health.ok) {
-      return { message: `ComfyUI not reachable at ${base} (HTTP ${health.status}).` };
-    }
-  } catch {
-    return { message: `ComfyUI not reachable at ${base}. Start ComfyUI or fix the URL in Settings.` };
-  }
-
-  const checkpoint = cfg.checkpoint || cfg.model;
-  if (!checkpoint) {
-    return {
-      message: `ComfyUI is up. Set an ${kind} checkpoint/model in Settings to queue a workflow.`,
-    };
-  }
-
-  // Minimal SD-style txt2img graph. Custom video graphs need MediaMaster presets later.
-  if (kind === "video") {
-    return {
-      message: `ComfyUI is up (${checkpoint}). Video workflows use MediaMaster presets — image generation can queue a basic graph now.`,
-    };
-  }
-
-  const seed = cfg.seed ?? Math.floor(Math.random() * 1_000_000_000);
-  const [width, height] = parseSize(cfg.size);
-  const graph = {
-    "3": {
-      class_type: "KSampler",
-      inputs: {
-        seed,
-        steps: 20,
-        cfg: 7,
-        sampler_name: "euler",
-        scheduler: "normal",
-        denoise: 1,
-        model: ["4", 0],
-        positive: ["6", 0],
-        negative: ["7", 0],
-        latent_image: ["5", 0],
-      },
-    },
-    "4": {
-      class_type: "CheckpointLoaderSimple",
-      inputs: { ckpt_name: checkpoint },
-    },
-    "5": {
-      class_type: "EmptyLatentImage",
-      inputs: { width, height, batch_size: 1 },
-    },
-    "6": {
-      class_type: "CLIPTextEncode",
-      inputs: { text: cfg.prompt, clip: ["4", 1] },
-    },
-    "7": {
-      class_type: "CLIPTextEncode",
-      inputs: { text: cfg.negativePrompt || "", clip: ["4", 1] },
-    },
-    "8": {
-      class_type: "VAEDecode",
-      inputs: { samples: ["3", 0], vae: ["4", 2] },
-    },
-    "9": {
-      class_type: "SaveImage",
-      inputs: { filename_prefix: "mediamaster", images: ["8", 0] },
-    },
-  };
-
-  try {
-    const queued = await fetch(`${base}/prompt`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ prompt: graph }),
-      signal: AbortSignal.timeout(30_000),
-    });
-    if (!queued.ok) {
-      const err = await queued.text().catch(() => "");
-      return {
-        message: `ComfyUI rejected the graph (HTTP ${queued.status}). Check checkpoint name "${checkpoint}". ${err.slice(0, 120)}`,
-      };
-    }
-    const body = (await queued.json()) as { prompt_id?: string };
-    return {
-      message: `Queued on ComfyUI (${checkpoint}${body.prompt_id ? `, id ${body.prompt_id.slice(0, 8)}` : ""}). Open ComfyUI for the preview, then save into the library.`,
-    };
-  } catch (e) {
-    return { message: e instanceof Error ? e.message : "ComfyUI queue failed" };
-  }
-}
-
-function parseSize(size?: string): [number, number] {
-  if (size && /^\d+x\d+$/.test(size)) {
-    const [w, h] = size.split("x").map(Number);
-    return [w || 1024, h || 1024];
-  }
-  return [1024, 1024];
 }

@@ -1,4 +1,5 @@
 import { newToken } from "@mediamaster/shared";
+import { ensureAnalyzeSettingsMigrated } from "./analyzeSettings.js";
 import { openDeploymentDb, getSetting } from "./db/deployment.js";
 import { createGatewayServer } from "./http.js";
 import { importMediaManagerAiSettings } from "./importMediaManagerAi.js";
@@ -22,6 +23,7 @@ seedGoogleOauthFromLocalFile(db, dataDir);
     );
   }
 }
+ensureAnalyzeSettingsMigrated(db);
 const bind = getSetting(db, "bind_address") || "127.0.0.1";
 const authRequired = getSetting(db, "auth_required") === "true";
 

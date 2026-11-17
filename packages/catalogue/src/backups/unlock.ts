@@ -1,5 +1,3 @@
-import fs from "node:fs";
-import path from "node:path";
 import {
   obfuscateSample,
   TIER_CAPS,
@@ -10,6 +8,7 @@ import type { BackupKind } from "./detect.js";
 import { checkAbPassword, isAbEncrypted, readAbHeader } from "./androidAb.js";
 import { findAndroidAb } from "./detect.js";
 import { tryUnlockIosKeybag } from "./iosKeybag.js";
+import { iosBackupIsEncrypted } from "./iosPlist.js";
 
 export type UnlockCheckpoint = {
   locationId: string;
@@ -52,18 +51,8 @@ export async function tryBackupPassword(
   return true;
 }
 
-function iosLooksEncrypted(rootPath: string): boolean {
-  try {
-    const plist = fs.readFileSync(path.join(rootPath, "Manifest.plist"));
-    const text = plist.toString("latin1");
-    return /IsEncrypted[\s\S]{0,40}true/i.test(text) || text.includes("BackupKeyBag");
-  } catch {
-    return false;
-  }
-}
-
 function tryIosPassword(rootPath: string, password: string): boolean {
-  if (!iosLooksEncrypted(rootPath)) return true;
+  if (!iosBackupIsEncrypted(rootPath)) return true;
   if (!password) return false;
   return tryUnlockIosKeybag(rootPath, password);
 }

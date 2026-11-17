@@ -11,6 +11,7 @@ const PHOTO = new Set([
   ".tiff",
   ".heic",
   ".heif",
+  ".avif",
   ".dng",
   ".cr2",
   ".cr3",
@@ -28,15 +29,17 @@ const VIDEO = new Set([
   ".wmv",
   ".mts",
   ".m2ts",
+  ".3gp",
+  ".ts",
 ]);
 
 /** Containers a browser <video> element can play directly. */
 const BROWSER_VIDEO = new Set([".mp4", ".m4v", ".mov", ".webm"]);
 
 /**
- * AVI, MKV, WMV, and MPEG transport streams are indexed, but browsers will not
- * decode them. HEVC (hvc1/hev1) inside .mov/.mp4 likewise needs an H.264 proxy
- * on platforms without a hardware HEVC decoder.
+ * AVI, MKV, WMV, 3GP, and MPEG transport streams are indexed, but browsers will
+ * not decode them. HEVC (hvc1/hev1) inside .mov/.mp4 likewise needs an H.264
+ * proxy on platforms without a hardware HEVC decoder.
  */
 export function needsPlaybackTranscode(name: string, codec?: string | null): boolean {
   if (codec === "hevc") return true;
@@ -51,7 +54,17 @@ export function needsImageProxy(name: string): boolean {
   return BROWSER_IMAGE_PROXY.has(extensionOf(name));
 }
 
-const AUDIO = new Set([".mp3", ".m4a", ".aac", ".flac", ".wav", ".ogg", ".aiff", ".aif"]);
+const AUDIO = new Set([
+  ".mp3",
+  ".m4a",
+  ".aac",
+  ".flac",
+  ".wav",
+  ".ogg",
+  ".aiff",
+  ".aif",
+  ".amr",
+]);
 
 const RAW = new Set([".dng", ".cr2", ".cr3", ".nef", ".arw"]);
 

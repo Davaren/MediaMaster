@@ -10,7 +10,16 @@ export function normalizeBackupPath(relativePath: string): string {
 /** True when the path is under cache or thumbnail dirs we never index. */
 export function isSkippedBackupMediaPath(relativePath: string): boolean {
   const p = `/${normalizeBackupPath(relativePath).toLowerCase()}/`;
-  return p.includes("/cache/") || p.includes("/.thumbnails/") || p.includes("/thumbnails/");
+  return (
+    p.includes("/cache/") ||
+    p.includes("/.thumbnails/") ||
+    p.includes("/thumbnails/") ||
+    p.includes("/stickercache/") ||
+    p.includes("/photocloudsharingdata/") ||
+    p.includes("/photodata/mutations/") ||
+    // iOS Photos generates small proxy JPEGs here; full-res lives under Media/DCIM.
+    p.includes("/photodata/thumbnails/")
+  );
 }
 
 export function isBackupMusicPath(relativePath: string): boolean {
@@ -66,6 +75,7 @@ export function classifyIosMediaSource(
   domain: string,
   relativePath: string,
 ): BackupMediaSource | null {
+  if (isSkippedBackupMediaPath(relativePath)) return null;
   const d = domain.toLowerCase();
   const p = normalizeBackupPath(relativePath).toLowerCase();
   const ext = extensionOf(path.basename(relativePath));
@@ -79,6 +89,9 @@ export function classifyIosMediaSource(
   ) {
     if (p.includes("library/sms/attachments/")) return "messages";
     if (isBackupMusicPath(relativePath)) return "music";
+    // CameraRollDomain also stores Photos proxies (thumbnails, cloud stubs, mutations).
+    // Keep DCIM + PhotoData Sync full-res; drop other PhotoData trees.
+    if (p.includes("/photodata/") && !p.includes("/photodata/sync/")) return null;
     return "camera";
   }
   if (p.includes("library/sms/attachments/") || d.includes("sms")) return "messages";

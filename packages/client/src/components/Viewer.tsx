@@ -1,7 +1,21 @@
 import { useEffect, useRef, useState } from "react";
-import { Link } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
 import { needsPlaybackTranscode, type ItemDetail, type ItemSummary } from "@mediamaster/shared/browser";
 import { clientApi } from "../api";
+
+function joinAbs(root: string, relative: string): string {
+  const base = root.replace(/[/\\]+$/, "");
+  const rel = relative.replace(/^[/\\]+/, "").replace(/\//g, "\\");
+  if (/^[a-zA-Z]:[\\/]/.test(base) || base.startsWith("\\\\")) {
+    return `${base}\\${rel}`;
+  }
+  return `${base}/${relative.replace(/^[/\\]+/, "")}`;
+}
+
+type DesktopBridge = {
+  revealInFolder?: (p: string) => Promise<void> | void;
+  openExternal?: (p: string) => Promise<void> | void;
+};
 import {
   clearAudioQueue,
   enqueueAudio,
@@ -12,7 +26,12 @@ import {
   storeVideoResume,
   type AudioQueueState,
 } from "../audioQueue";
+import { stepViewerIndex } from "../slideshow";
 import { useApp } from "../state";
+import { EnhanceSwapPanel } from "./EnhanceSwapPanel";
+import { FaceAssignDialog } from "./FaceAssignDialog";
+import { PersonPicker } from "./PersonPicker";
+import { VideoPlaybackBar } from "./VideoPlaybackBar";
 
 type Props = {
   items: ItemSummary[];
@@ -38,10 +57,13 @@ export function Viewer({
   playLive = false,
 }: Props) {
   const { messages, session, locations } = useApp();
+  const navigate = useNavigate();
   const item = items[index];
-  const messageLocationId = item?.messageChatId
-    ? locations.find((l) => l.catalogId === item.catalogId)?.id
-    : undefined;
+  const desktop = (window as Window & { mediamasterDesktop?: DesktopBridge }).mediamasterDesktop;
+  const messageLocationId =
+    item?.backupSource === "messages"
+      ? locations.find((l) => l.catalogId === item.catalogId)?.id
+      : undefined;
   const [scale, setScale] = useState(1);
   const [offset, setOffset] = useState({ x: 0, y: 0 });
   const [detail, setDetail] = useState<ItemDetail | null>(null);
@@ -53,36 +75,93 @@ export function Viewer({
   const [rating, setRating] = useState<number | null>(null);
   const [dateOverride, setDateOverride] = useState<string>("");
   const [showInfo, setShowInfo] = useState(true);
+  const [showEnhance, setShowEnhance] = useState(false);
   const [showEdited, setShowEdited] = useState(true);
+  const [showFaces, setShowFaces] = useState(true);
+  const [annotateMode, setAnnotateMode] = useState(false);
+  const [faces, setFaces] = useState<
+    Array<{
+      id: string;
+      catalogId: string;
+      personId: string | null;
+      personName: string | null;
+      status: string;
+      score: number | null;
+      x: number;
+      y: number;
+      w: number;
+      h: number;
+      origin: string | null;
+    }>
+  >([]);
+  const [markedSafe, setMarkedSafe] = useState(false);
+  const [suggestedTags, setSuggestedTags] = useState<Array<{ tag: string; confidence: number | null }>>(
+    [],
+  );
+  const [people, setPeople] = useState<
+    Array<{ id: string; name: string; photoCount: number; thumbnailFaceId?: string | null }>
+  >([]);
+  const [personTags, setPersonTags] = useState<
+    Array<{ personId: string; personName: string; createdAt: number }>
+  >([]);
+  const [taggingPerson, setTaggingPerson] = useState(false);
+  const [personTagError, setPersonTagError] = useState<string | null>(null);
+  const [selectedFaceId, setSelectedFaceId] = useState<string | null>(null);
+  const [dragBox, setDragBox] = useState<{ x0: number; y0: number; x1: number; y1: number } | null>(
+    null,
+  );
+  const imageWrapRef = useRef<HTMLDivElement | null>(null);
   const [slideshow, setSlideshow] = useState(false);
   const [slideSec, setSlideSec] = useState<(typeof SLIDE_INTERVALS)[number]>(3);
-  const [holdingLive, setHoldingLive] = useState(false);
   const [playingLive, setPlayingLive] = useState(playLive);
   const [playbackRate, setPlaybackRate] = useState(1);
   const [videoPhase, setVideoPhase] = useState<"loading" | "ready" | "error">("loading");
   const [showPreparing, setShowPreparing] = useState(false);
+  const [analyzeNote, setAnalyzeNote] = useState<string | null>(null);
   const [audioQueue, setAudioQueue] = useState<AudioQueueState>(() => loadAudioQueue());
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const dragging = useRef<{ x: number; y: number } | null>(null);
-  const scopeIds = selectionScope?.length ? selectionScope : null;
+  // Multi-select only — a single selected id is the normal open path and must not trap slideshow.
+  const scopeIds = selectionScope && selectionScope.length > 1 ? selectionScope : null;
   const tagInputRef = useRef<HTMLInputElement | null>(null);
+  const indexRef = useRef(index);
+  const itemsRef = useRef(items);
+  const onIndexRef = useRef(onIndex);
+  const scopeIdsRef = useRef(scopeIds);
+  indexRef.current = index;
+  itemsRef.current = items;
+  onIndexRef.current = onIndex;
+  scopeIdsRef.current = scopeIds;
 
   useEffect(() => {
     setPlayingLive(playLive);
   }, [playLive, item?.id]);
 
   useEffect(() => {
+    if (!playingLive || !item?.liveCompanionId) return;
+    setVideoPhase("loading");
+    setShowPreparing(false);
+    const preparing = window.setTimeout(() => setShowPreparing(true), 400);
+    return () => window.clearTimeout(preparing);
+  }, [playingLive, item?.id, item?.liveCompanionId]);
+
+  useEffect(() => {
     setScale(1);
     setOffset({ x: 0, y: 0 });
     setVideoPhase("loading");
     setShowPreparing(false);
+    setShowEnhance(false);
+    setAnalyzeNote(null);
     setTagSuggestions([]);
+    setMarkedSafe(false);
     if (!item) return;
     const preparing =
-      item.kind === "video" || (playLive && item.liveCompanionId)
-        ? window.setTimeout(() => setShowPreparing(true), 400)
-        : undefined;
+      item.kind === "video" ? window.setTimeout(() => setShowPreparing(true), 400) : undefined;
+    setSelectedFaceId(null);
+    setDragBox(null);
+    setTaggingPerson(false);
+    setPersonTagError(null);
     void clientApi
       .itemDetail(item.id)
       .then((d) => {
@@ -90,11 +169,29 @@ export function Viewer({
         setCaption(d.caption || "");
         setNotes(d.notes || "");
         setTags((d.tags || []).join(", "));
+        setSuggestedTags(d.suggestedTags || []);
         setRating(d.rating);
         const effective = d.dateOverride ?? d.captureTime;
         setDateOverride(effective ? new Date(effective).toISOString().slice(0, 16) : "");
       })
       .catch(() => setDetail(null));
+    if (item.kind === "photo") {
+      void clientApi
+        .itemFaces(item.id)
+        .then((r) => setFaces(r.faces))
+        .catch(() => setFaces([]));
+      void clientApi
+        .itemPersonTags(item.id)
+        .then((r) => setPersonTags(r.people))
+        .catch(() => setPersonTags([]));
+      void clientApi
+        .people()
+        .then((r) => setPeople(r.people))
+        .catch(() => setPeople([]));
+    } else {
+      setFaces([]);
+      setPersonTags([]);
+    }
     return () => {
       if (preparing !== undefined) window.clearTimeout(preparing);
     };
@@ -103,17 +200,11 @@ export function Viewer({
   useEffect(() => {
     if (!slideshow) return;
     const id = window.setInterval(() => {
-      if (scopeIds) {
-        const pos = scopeIds.indexOf(items[index]?.id || "");
-        const nextId = scopeIds[(pos + 1) % scopeIds.length];
-        const next = items.findIndex((i) => i.id === nextId);
-        if (next >= 0) onIndex(next);
-        return;
-      }
-      onIndex(Math.min(items.length - 1, index + 1) === index ? 0 : Math.min(items.length - 1, index + 1));
+      const next = stepViewerIndex(itemsRef.current, indexRef.current, scopeIdsRef.current, 1, true);
+      if (next !== indexRef.current) onIndexRef.current(next);
     }, slideSec * 1000);
     return () => window.clearInterval(id);
-  }, [slideshow, slideSec, index, items, onIndex, scopeIds]);
+  }, [slideshow, slideSec]);
 
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
@@ -123,8 +214,8 @@ export function Viewer({
         persistVideoTime();
         onClose();
       }
-      if (e.key === "ArrowRight") onIndex(Math.min(items.length - 1, index + 1));
-      if (e.key === "ArrowLeft") onIndex(Math.max(0, index - 1));
+      if (e.key === "ArrowRight") onIndex(stepViewerIndex(items, index, scopeIds, 1, false));
+      if (e.key === "ArrowLeft") onIndex(stepViewerIndex(items, index, scopeIds, -1, false));
       if (e.key === "+" || e.key === "=") setScale((s) => Math.min(8, s * 1.2));
       if (e.key === "-") setScale((s) => Math.max(0.2, s / 1.2));
       if (e.key === "0") {
@@ -133,20 +224,39 @@ export function Viewer({
       }
       if (e.key === " ") {
         e.preventDefault();
+        const video = videoRef.current;
+        const videoActive =
+          item?.kind === "video" || (Boolean(item?.liveCompanionId) && playingLive);
+        if (videoActive && video) {
+          if (video.paused || video.ended) void video.play().catch(() => undefined);
+          else video.pause();
+          return;
+        }
         setSlideshow((v) => !v);
       }
       if (e.key.toLowerCase() === "i") setShowInfo((v) => !v);
+      if (e.key.toLowerCase() === "b" && item?.kind === "photo") setShowFaces((v) => !v);
+      if (e.key.toLowerCase() === "t") {
+        setShowInfo(true);
+        tagInputRef.current?.focus();
+      }
+      if (e.key.toLowerCase() === "a" && item?.kind === "photo" && canEdit) {
+        setAnalyzeNote("Starting analysis…");
+        void clientApi
+          .analyzeFiles([item])
+          .then(() => setAnalyzeNote("Analysis started"))
+          .catch((err: Error) => setAnalyzeNote(err.message));
+      }
       if (e.key.toLowerCase() === "e" && item?.kind === "photo") {
         window.location.href = `/editor/${item.id}`;
       }
-      if (e.key.toLowerCase() === "f") {
-        if (item?.liveCompanionId) setPlayingLive((v) => !v);
-        else setHoldingLive((v) => !v);
+      if (e.key.toLowerCase() === "f" && item?.liveCompanionId) {
+        setPlayingLive((v) => !v);
       }
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [index, items.length, onClose, onIndex, item]);
+  }, [index, items, onClose, onIndex, item, playingLive, canEdit, scopeIds]);
 
   function persistVideoTime() {
     const el = videoRef.current;
@@ -162,6 +272,95 @@ export function Viewer({
 
   if (!item) return null;
 
+  const selectedFace = faces.find((f) => f.id === selectedFaceId) ?? null;
+
+  async function refreshFacesAndPeople() {
+    if (!item) return;
+    const [facesRes, tagsRes, peopleRes] = await Promise.all([
+      clientApi.itemFaces(item.id),
+      clientApi.itemPersonTags(item.id),
+      clientApi.people(),
+    ]);
+    setFaces(facesRes.faces);
+    setPersonTags(tagsRes.people);
+    setPeople(peopleRes.people);
+  }
+
+  const peopleOnPhoto = (() => {
+    const byId = new Map<
+      string,
+      { personId: string; personName: string; viaFace: boolean; viaTag: boolean }
+    >();
+    for (const f of faces) {
+      if (f.status !== "assigned" || !f.personId || !f.personName) continue;
+      const existing = byId.get(f.personId);
+      if (existing) existing.viaFace = true;
+      else {
+        byId.set(f.personId, {
+          personId: f.personId,
+          personName: f.personName,
+          viaFace: true,
+          viaTag: false,
+        });
+      }
+    }
+    for (const t of personTags) {
+      const existing = byId.get(t.personId);
+      if (existing) existing.viaTag = true;
+      else {
+        byId.set(t.personId, {
+          personId: t.personId,
+          personName: t.personName,
+          viaFace: false,
+          viaTag: true,
+        });
+      }
+    }
+    return [...byId.values()].sort((a, b) => a.personName.localeCompare(b.personName));
+  })();
+
+  const taggedPersonIds = new Set(peopleOnPhoto.map((p) => p.personId));
+
+  async function tagPersonOnThisPhoto(personId: string) {
+    if (!item) return;
+    setPersonTagError(null);
+    try {
+      await clientApi.tagPersonOnFile(item.id, personId);
+      await refreshFacesAndPeople();
+      setTaggingPerson(false);
+      onChanged?.();
+    } catch (err) {
+      setPersonTagError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  async function tagNewPersonOnThisPhoto(name: string) {
+    const trimmed = name.trim();
+    if (!trimmed || !item) return;
+    setPersonTagError(null);
+    try {
+      const created = await clientApi.createPerson(trimmed);
+      await clientApi.tagPersonOnFile(item.id, created.person.id);
+      await refreshFacesAndPeople();
+      setTaggingPerson(false);
+      onChanged?.();
+    } catch (err) {
+      setPersonTagError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  async function removePersonTag(personId: string) {
+    if (!item) return;
+    setPersonTagError(null);
+    try {
+      await clientApi.untagPersonOnFile(item.id, personId);
+      await refreshFacesAndPeople();
+      onChanged?.();
+    } catch (err) {
+      setPersonTagError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
   const src =
     clientApi.mediaUrl(
       item.id,
@@ -173,7 +372,7 @@ export function Viewer({
   const motionSrc = item.liveCompanionId
     ? clientApi.mediaUrl(item.liveCompanionId, "original")
     : null;
-  const showLiveVideo = Boolean(motionSrc && (playingLive || holdingLive));
+  const showLiveVideo = Boolean(motionSrc && playingLive);
 
   async function saveOverlay() {
     if (!canEdit) return;
@@ -218,11 +417,12 @@ export function Viewer({
   return (
     <div className="viewer-overlay" role="dialog" aria-label="Viewer">
       <div className="viewer-top">
-        <div>
+        <div className="viewer-top-title">
           {item.name} ({index + 1}/{items.length})
           {slideshow ? ` · slideshow ${slideSec}s` : ""}
+          {analyzeNote ? ` · ${analyzeNote}` : ""}
         </div>
-        <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap" }}>
+        <div className="viewer-top-actions">
           <select
             aria-label="Slideshow interval"
             value={slideSec}
@@ -250,13 +450,91 @@ export function Viewer({
           <button type="button" className="btn" onClick={() => setShowInfo((v) => !v)}>
             Info
           </button>
-          <button type="button" className="btn" onClick={() => onIndex(Math.max(0, index - 1))}>
+          {item.kind === "photo" ? (
+            <>
+              {canEdit ? (
+                <button
+                  type="button"
+                  className="btn"
+                  title="Scan this photo for faces, tags, and captions"
+                  onClick={() => {
+                    setAnalyzeNote("Starting analysis…");
+                    void clientApi
+                      .analyzeFiles([item])
+                      .then(() => setAnalyzeNote("Analysis started"))
+                      .catch((err: Error) => setAnalyzeNote(err.message));
+                  }}
+                >
+                  Analyze
+                </button>
+              ) : null}
+              <button
+                type="button"
+                className="btn"
+                title="Find similar photos"
+                onClick={() => {
+                  void clientApi
+                    .findSimilar(item.id, item.catalogId)
+                    .then((r) => {
+                      const ids = [item.id, ...r.fileIds.filter((id) => id !== item.id)].slice(0, 24);
+                      if (ids.length < 2) {
+                        setAnalyzeNote("No similar photos indexed yet");
+                        return;
+                      }
+                      onClose();
+                      navigate(`/compare?ids=${encodeURIComponent(ids.join(","))}`);
+                    })
+                    .catch((err: Error) => setAnalyzeNote(err.message));
+                }}
+              >
+                Similar
+              </button>
+              <button type="button" className="btn" onClick={() => setShowFaces((v) => !v)}>
+                {showFaces ? "Hide faces" : "Faces"}
+              </button>
+              {canEdit ? (
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => setAnnotateMode((v) => !v)}
+                  aria-pressed={annotateMode}
+                >
+                  {annotateMode ? "Stop draw" : "Draw face"}
+                </button>
+              ) : null}
+              {canEdit ? (
+                <button
+                  type="button"
+                  className="btn"
+                  title="Tag someone even when their face is not visible"
+                  onClick={() => {
+                    setShowInfo(true);
+                    setTaggingPerson(true);
+                    setPersonTagError(null);
+                  }}
+                  aria-pressed={taggingPerson}
+                >
+                  Tag person
+                </button>
+              ) : null}
+            </>
+          ) : null}
+          {item.kind === "photo" || item.kind === "video" ? (
+            <button type="button" className="btn" onClick={() => setShowEnhance((v) => !v)}>
+              {showEnhance ? "Hide AI" : "Enhance / Swap"}
+            </button>
+          ) : null}
+          <button
+            type="button"
+            className="btn"
+            onClick={() => onIndex(stepViewerIndex(items, index, scopeIds, -1, false))}
+          >
             Prev
           </button>
           <button
             type="button"
             className="btn"
-            onClick={() => onIndex(Math.min(items.length - 1, index + 1))}
+            onClick={() => onIndex(stepViewerIndex(items, index, scopeIds, 1, false))}
           >
             Next
           </button>
@@ -287,7 +565,10 @@ export function Viewer({
             setScale((s) => Math.min(8, Math.max(0.2, s * (e.deltaY < 0 ? 1.1 : 0.9))));
           }}
           onPointerDown={(e) => {
-            if (motionSrc && item.kind === "photo") setHoldingLive(true);
+            const target = e.target as HTMLElement;
+            if (target.closest("video, audio, .viewer-video-controls, button, input, select, a")) {
+              return;
+            }
             dragging.current = { x: e.clientX - offset.x, y: e.clientY - offset.y };
             (e.target as HTMLElement).setPointerCapture?.(e.pointerId);
           }}
@@ -297,11 +578,10 @@ export function Viewer({
           }}
           onPointerUp={() => {
             dragging.current = null;
-            setHoldingLive(false);
           }}
         >
           {item.kind === "video" ? (
-            <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: "0.75rem" }}>
+            <div className="viewer-video-wrap">
               {videoPhase === "error" ? (
                 <p style={{ color: "var(--muted)" }}>This video could not be played.</p>
               ) : showPreparing && videoPhase === "loading" ? (
@@ -311,10 +591,8 @@ export function Viewer({
                 key={item.id}
                 ref={videoRef}
                 src={src}
-                controls
                 autoPlay
                 playsInline
-                style={{ maxWidth: "100%", maxHeight: "100%" }}
                 onLoadedMetadata={() => {
                   const el = videoRef.current;
                   if (!el) return;
@@ -331,6 +609,13 @@ export function Viewer({
                   setVideoPhase("error");
                 }}
               />
+              {videoPhase !== "error" ? (
+                <VideoPlaybackBar
+                  videoRef={videoRef}
+                  mediaKey={item.id}
+                  onRateChange={setPlaybackRate}
+                />
+              ) : null}
             </div>
           ) : item.kind === "audio" ? (
             <div>
@@ -437,43 +722,204 @@ export function Viewer({
               ) : null}
             </div>
           ) : showLiveVideo && motionSrc ? (
-            <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: "0.75rem" }}>
+            <div className="viewer-video-wrap">
               {showPreparing && videoPhase === "loading" ? (
                 <p style={{ color: "var(--muted)" }}>Preparing Live Photo…</p>
               ) : null}
               <video
-                key={`${item.id}-live-${playingLive ? "play" : "hold"}`}
+                key={`${item.id}-live`}
                 ref={videoRef}
                 src={motionSrc}
                 autoPlay
-                loop={holdingLive && !playingLive}
-                muted={holdingLive && !playingLive}
-                controls={playingLive}
                 playsInline
-                style={{ maxWidth: "100%", maxHeight: "100%" }}
                 onLoadedData={() => setVideoPhase("ready")}
+                onEnded={() => setPlayingLive(false)}
                 onError={() => {
                   if (videoRef.current?.error?.code === 1) return;
                   setVideoPhase("error");
                 }}
               />
+              {videoPhase !== "error" ? (
+                <VideoPlaybackBar
+                  videoRef={videoRef}
+                  mediaKey={`${item.id}-live`}
+                  showRate={false}
+                />
+              ) : null}
             </div>
           ) : (
-            <img
-              src={src}
-              alt={item.name}
-              style={{ transform: `translate(${offset.x}px, ${offset.y}px) scale(${scale})` }}
-              draggable={false}
-            />
+            <div
+              ref={imageWrapRef}
+              style={{ position: "relative", display: "inline-block", maxWidth: "100%", maxHeight: "100%" }}
+              onPointerDown={(e) => {
+                if (!annotateMode || !canEdit || item.kind !== "photo") return;
+                const rect = imageWrapRef.current?.getBoundingClientRect();
+                if (!rect || rect.width < 1 || rect.height < 1) return;
+                e.preventDefault();
+                e.stopPropagation();
+                const x = (e.clientX - rect.left) / rect.width;
+                const y = (e.clientY - rect.top) / rect.height;
+                setDragBox({ x0: x, y0: y, x1: x, y1: y });
+              }}
+              onPointerMove={(e) => {
+                if (!dragBox || !imageWrapRef.current) return;
+                const rect = imageWrapRef.current.getBoundingClientRect();
+                const x = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
+                const y = Math.min(1, Math.max(0, (e.clientY - rect.top) / rect.height));
+                setDragBox({ ...dragBox, x1: x, y1: y });
+              }}
+              onPointerUp={() => {
+                if (!dragBox || !canEdit) {
+                  setDragBox(null);
+                  return;
+                }
+                const x = Math.min(dragBox.x0, dragBox.x1);
+                const y = Math.min(dragBox.y0, dragBox.y1);
+                const w = Math.abs(dragBox.x1 - dragBox.x0);
+                const h = Math.abs(dragBox.y1 - dragBox.y0);
+                setDragBox(null);
+                if (w < 0.02 || h < 0.02) return;
+                void clientApi
+                  .createManualFace({
+                    fileId: item.id,
+                    catalogId: item.catalogId,
+                    x,
+                    y,
+                    w,
+                    h,
+                  })
+                  .then(() => clientApi.itemFaces(item.id))
+                  .then((r) => setFaces(r.faces))
+                  .catch(() => undefined);
+              }}
+            >
+              <img
+                src={src}
+                alt={item.name}
+                style={{ transform: `translate(${offset.x}px, ${offset.y}px) scale(${scale})`, display: "block", maxWidth: "100%", maxHeight: "80vh" }}
+                draggable={false}
+              />
+              {showFaces && item.kind === "photo"
+                ? faces.map((f, faceIndex) => (
+                    <button
+                      key={f.id}
+                      type="button"
+                      className="face-box"
+                      title={f.personName || "Unassigned"}
+                      aria-label={`Face ${faceIndex + 1}${f.personName ? `, ${f.personName}` : ", unassigned"}`}
+                      aria-pressed={selectedFaceId === f.id}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setSelectedFaceId((id) => (id === f.id ? null : f.id));
+                      }}
+                      style={{
+                        position: "absolute",
+                        left: `${f.x * 100}%`,
+                        top: `${f.y * 100}%`,
+                        width: `${f.w * 100}%`,
+                        height: `${f.h * 100}%`,
+                        border: selectedFaceId === f.id ? "2px solid #5b9cff" : "2px solid #f5c542",
+                        background: "transparent",
+                        cursor: "pointer",
+                        padding: 0,
+                        boxSizing: "border-box",
+                        zIndex: selectedFaceId === f.id ? 3 : 1,
+                      }}
+                    >
+                      <span className="face-box-label">
+                        {f.personName || (faces.length > 1 ? `Face ${faceIndex + 1}` : "Unassigned")}
+                      </span>
+                    </button>
+                  ))
+                : null}
+              {showFaces && selectedFace && canEdit ? (
+                <FaceAssignDialog
+                  faceIds={[selectedFace.id]}
+                  representativeFaceId={selectedFace.id}
+                  people={people}
+                  currentPersonId={
+                    selectedFace.status === "suggested" ? undefined : selectedFace.personId
+                  }
+                  suggestedPersonId={
+                    selectedFace.status === "suggested"
+                      ? selectedFace.personId ?? undefined
+                      : undefined
+                  }
+                  suggestedPersonName={
+                    selectedFace.status === "suggested"
+                      ? selectedFace.personName ?? undefined
+                      : undefined
+                  }
+                  matchScore={
+                    selectedFace.status === "suggested" ? selectedFace.score ?? undefined : undefined
+                  }
+                  reviewSkipped={selectedFace.status === "reviewed"}
+                  initialName={
+                    selectedFace.status !== "suggested"
+                      ? selectedFace.personName ?? ""
+                      : ""
+                  }
+                  onDeleteAnnotation={
+                    selectedFace.origin === "manual"
+                      ? async () => {
+                          await clientApi.deleteManualFace({
+                            faceId: selectedFace.id,
+                            catalogId: selectedFace.catalogId || item.catalogId,
+                          });
+                        }
+                      : undefined
+                  }
+                  onClose={() => setSelectedFaceId(null)}
+                  onAssigned={() => {
+                    void refreshFacesAndPeople().then(() => setSelectedFaceId(null));
+                  }}
+                />
+              ) : null}
+              {dragBox ? (
+                <div
+                  style={{
+                    position: "absolute",
+                    left: `${Math.min(dragBox.x0, dragBox.x1) * 100}%`,
+                    top: `${Math.min(dragBox.y0, dragBox.y1) * 100}%`,
+                    width: `${Math.abs(dragBox.x1 - dragBox.x0) * 100}%`,
+                    height: `${Math.abs(dragBox.y1 - dragBox.y0) * 100}%`,
+                    border: "2px dashed #5b9cff",
+                    pointerEvents: "none",
+                  }}
+                />
+              ) : null}
+            </div>
           )}
+          {item.liveCompanionId ? (
+            <button
+              type="button"
+              className={`media-badge live-badge viewer-live-badge${playingLive ? " active" : ""}`}
+              aria-label={playingLive ? "Show still photo" : `Play Live Photo ${item.name}`}
+              aria-pressed={playingLive}
+              onPointerDown={(e) => {
+                e.stopPropagation();
+              }}
+              onClick={(e) => {
+                e.stopPropagation();
+                setPlayingLive((v) => !v);
+              }}
+            >
+              LIVE
+            </button>
+          ) : null}
         </div>
+        {showEnhance && (item.kind === "photo" || item.kind === "video") ? (
+          <div style={{ margin: "0.75rem", overflow: "auto", maxHeight: "50vh" }}>
+            <EnhanceSwapPanel item={item} onClose={() => setShowEnhance(false)} />
+          </div>
+        ) : null}
         {showInfo ? (
           <aside className="panel" style={{ margin: "0.75rem", overflow: "auto" }}>
             <h2 style={{ fontSize: "1rem", marginTop: 0 }}>{messages.technicalInfo}</h2>
-            {messageLocationId && item?.messageChatId ? (
+            {messageLocationId ? (
               <p>
                 <Link
-                  to={`/browse/locations/${messageLocationId}/phone?category=messages&chat=${encodeURIComponent(item.messageChatId)}`}
+                  to={`/browse/locations/${messageLocationId}/phone?category=messages${item.messageChatId ? `&chat=${encodeURIComponent(item.messageChatId)}` : ""}${item.messageId ? `&message=${encodeURIComponent(item.messageId)}` : ""}&file=${encodeURIComponent(item.id)}`}
                 >
                   View in Messages
                 </Link>
@@ -497,25 +943,6 @@ export function Viewer({
                 )}
               </pre>
             ) : null}
-            {item.kind === "video" ? (
-              <>
-                <label>Playback speed</label>
-                <select
-                  value={playbackRate}
-                  onChange={(e) => {
-                    const rate = Number(e.target.value);
-                    setPlaybackRate(rate);
-                    if (videoRef.current) videoRef.current.playbackRate = rate;
-                  }}
-                >
-                  {[0.5, 0.75, 1, 1.25, 1.5, 2].map((r) => (
-                    <option key={r} value={r}>
-                      {r}x
-                    </option>
-                  ))}
-                </select>
-              </>
-            ) : null}
             <label>Date taken override</label>
             <input
               type="datetime-local"
@@ -538,6 +965,144 @@ export function Viewer({
             </select>
             <label>{messages.caption}</label>
             <input value={caption} disabled={!canEdit} onChange={(e) => setCaption(e.target.value)} />
+            {suggestedTags.length ? (
+              <div style={{ marginBottom: "0.5rem" }}>
+                <div style={{ fontSize: "0.85rem", color: "var(--muted)" }}>Suggested tags</div>
+                {suggestedTags.map((t) => (
+                  <div key={t.tag} style={{ display: "flex", gap: "0.35rem", alignItems: "center", marginTop: 4 }}>
+                    <span>{t.tag}</span>
+                    {canEdit ? (
+                      <>
+                        <button
+                          type="button"
+                          className="btn"
+                          onClick={() =>
+                            void clientApi.acceptSceneTag(item.id, t.tag).then(() => {
+                              setSuggestedTags((list) => list.filter((x) => x.tag !== t.tag));
+                              setTags((prev) =>
+                                prev
+                                  .split(",")
+                                  .map((s) => s.trim())
+                                  .filter(Boolean)
+                                  .concat(t.tag)
+                                  .join(", "),
+                              );
+                            })
+                          }
+                        >
+                          Accept
+                        </button>
+                        <button
+                          type="button"
+                          className="btn"
+                          onClick={() =>
+                            void clientApi
+                              .dismissSceneTag(item.id, t.tag, item.catalogId)
+                              .then(() => {
+                                setSuggestedTags((list) => list.filter((x) => x.tag !== t.tag));
+                              })
+                          }
+                        >
+                          Dismiss
+                        </button>
+                      </>
+                    ) : null}
+                  </div>
+                ))}
+              </div>
+            ) : null}
+            {canEdit && item.nsfw && !markedSafe ? (
+              <button
+                type="button"
+                className="btn"
+                style={{ marginBottom: "0.5rem" }}
+                onClick={() =>
+                  void clientApi.markNsfwSafe(item.id, item.catalogId).then(() => {
+                    setMarkedSafe(true);
+                    setSuggestedTags((list) =>
+                      list.filter((t) => t.tag !== "nsfw" && t.tag !== "nudity"),
+                    );
+                    onChanged?.();
+                  })
+                }
+              >
+                Mark as safe
+              </button>
+            ) : null}
+            {item.kind === "photo" ? (
+              <div className="viewer-people-section">
+                <label>People</label>
+                {peopleOnPhoto.length ? (
+                  <div className="viewer-people-chips">
+                    {peopleOnPhoto.map((p) => (
+                      <span key={p.personId} className="chip viewer-person-chip">
+                        <span>
+                          {p.personName}
+                          {!p.viaFace && p.viaTag ? (
+                            <span className="viewer-person-chip-note"> (tagged)</span>
+                          ) : null}
+                        </span>
+                        {canEdit && p.viaTag ? (
+                          <button
+                            type="button"
+                            className="viewer-person-chip-remove"
+                            title={
+                              p.viaFace
+                                ? "Remove photo tag (face assignment kept)"
+                                : `Remove ${p.personName}`
+                            }
+                            aria-label={`Remove tag for ${p.personName}`}
+                            onClick={() => void removePersonTag(p.personId)}
+                          >
+                            ×
+                          </button>
+                        ) : null}
+                      </span>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="viewer-people-empty">No people tagged on this photo.</p>
+                )}
+                {canEdit ? (
+                  taggingPerson ? (
+                    <div className="viewer-tag-person">
+                      <PersonPicker
+                        people={people.filter((p) => !taggedPersonIds.has(p.id))}
+                        label="Tag person"
+                        autoFocus
+                        onSelect={(person) => void tagPersonOnThisPhoto(person.id)}
+                        onCreateNew={(name) => void tagNewPersonOnThisPhoto(name)}
+                      />
+                      {personTagError ? (
+                        <p className="face-assign-error">{personTagError}</p>
+                      ) : null}
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() => {
+                          setTaggingPerson(false);
+                          setPersonTagError(null);
+                        }}
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn"
+                      style={{ marginTop: "0.35rem" }}
+                      onClick={() => {
+                        setTaggingPerson(true);
+                        setPersonTagError(null);
+                      }}
+                    >
+                      Tag person
+                    </button>
+                  )
+                ) : null}
+              </div>
+            ) : null}
             <label>{messages.notes}</label>
             <input value={notes} disabled={!canEdit} onChange={(e) => setNotes(e.target.value)} />
             <label>{messages.tags}</label>
@@ -629,15 +1194,38 @@ export function Viewer({
                   Edit
                 </a>
               ) : null}
-              {session?.clientCapabilities.revealInFolder ? (
-                <button type="button" className="btn">
+              {session?.clientCapabilities.revealInFolder && desktop?.revealInFolder ? (
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => {
+                    const loc = locations.find((l) => l.catalogId === item.catalogId);
+                    if (!loc?.path) return;
+                    const abs = joinAbs(loc.path, item.relativePath);
+                    void desktop.revealInFolder?.(abs);
+                  }}
+                >
                   Reveal
+                </button>
+              ) : null}
+              {session?.clientCapabilities.openExternal && desktop?.openExternal ? (
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => {
+                    const loc = locations.find((l) => l.catalogId === item.catalogId);
+                    if (!loc?.path) return;
+                    const abs = joinAbs(loc.path, item.relativePath);
+                    void desktop.openExternal?.(abs);
+                  }}
+                >
+                  Open external
                 </button>
               ) : null}
             </div>
             {item.liveCompanionId ? (
               <p style={{ color: "var(--muted)", fontSize: "0.8rem" }}>
-                Live Photo — Play Live, press and hold, or press F
+                Live Photo — click the LIVE indicator or press F to play
               </p>
             ) : null}
           </aside>

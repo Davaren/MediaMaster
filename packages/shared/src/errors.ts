@@ -8,7 +8,9 @@ export type ApiErrorCode =
   | "backup_readonly"
   | "catalog_in_use"
   | "conflict"
-  | "invalid";
+  | "invalid"
+  | "video_preset_unavailable"
+  | "upload_failed";
 
 export type ApiErrorBody = {
   error: {

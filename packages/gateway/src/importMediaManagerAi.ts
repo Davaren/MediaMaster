@@ -6,6 +6,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
+  patchAnalyzeSettings,
+  pickAnalyzeSettings,
+  stripAnalyzeSettings,
+} from "./analyzeSettings.js";
+import {
   defaultProfileSettings,
   getLocalDefaultProfileId,
   type DeploymentDb,
@@ -57,6 +62,14 @@ type MmAi = Record<string, unknown>;
 
 function str(v: unknown): string {
   return typeof v === "string" ? v : "";
+}
+
+function formatNodeMapping(raw: unknown): string {
+  if (!raw || typeof raw !== "object") return "";
+  return Object.entries(raw as Record<string, unknown>)
+    .filter(([, v]) => typeof v === "string" && v.trim())
+    .map(([k, v]) => `${k}=${String(v).trim()}`)
+    .join("\n");
 }
 
 function bool(v: unknown, fallback: boolean): boolean {
@@ -143,10 +156,31 @@ export function importMediaManagerAiSettings(
     str(ai.remoteLlmCaptionModel) ||
     str(ai.remoteLlmModel) ||
     "";
+  const captionKind = str(captionProv?.kind || captionProv?.type || ai.captionProvider).toLowerCase();
+  let captionProvider: "openai" | "ollama" | "none" = "none";
+  if (captionKind === "ollama") captionProvider = "ollama";
+  else if (
+    captionKind === "openai" ||
+    captionKind === "openai_compatible" ||
+    captionKind === "openai-compatible" ||
+    captionKind === "openrouter" ||
+    captionKind === "grok" ||
+    captionKind === "custom" ||
+    captionKind === "remote"
+  ) {
+    captionProvider = "openai";
+  } else if (captionKind === "none" || captionKind === "") {
+    // Explicit none, or legacy remote flag with a URL → treat URL as openai-compatible.
+    captionProvider = str(ai.captionProvider) === "remote" && captionBase ? "openai" : "none";
+  } else if (captionBase) {
+    captionProvider = "openai";
+  }
 
   const patch: Record<string, unknown> = {
     faceTier: str(ai.faceTier) || current.faceTier,
-    cloudFaceProvider: str(ai.cloudFaceProvider) || "aws-rekognition",
+    cloudFaceProvider: str(ai.cloudFaceProvider) || "ollama",
+    cloudFaceEndpoint: str(ai.cloudFaceEndpoint) || current.cloudFaceEndpoint || "",
+    cloudFaceModel: str(ai.cloudFaceModel) || current.cloudFaceModel || "qwen3.8:27b",
     nsfwEnabled: bool(ai.nsfwCheckEnabled, true),
     nsfwThreshold: num(ai.nsfwThreshold, 0.7),
     videoFaceMode: mapVideoFaceMode(ai.videoFaceMode),
@@ -161,10 +195,10 @@ export function importMediaManagerAiSettings(
     faceAutoAssignMinMargin: num(ai.faceAutoAssignMinMargin, 0.12),
     facePlaceholderAutoCreate: bool(ai.facePlaceholderAutoCreate, false),
     autoAnalyzeOnScan: bool(ai.autoAnalyzeOnScan, false),
-    captionProvider: str(ai.captionProvider) || "none",
+    captionProvider,
     agentProvider: str(ai.agentProvider) || "none",
     remoteLlmPreset: str(ai.remoteLlmPreset) || "",
-    captionEndpoint: captionBase,
+    captionEndpoint: captionProvider === "none" ? "" : captionBase,
     captionModel,
     captionVisionModel:
       str(captionProv?.visionModel) || str(ai.remoteLlmVisionModel) || "",
@@ -190,12 +224,17 @@ export function importMediaManagerAiSettings(
     comfyImageUrl: str(imageProv?.baseUrl) || "",
     comfyImageModel: str(imageProv?.model) || "",
     comfyImageCheckpoint: str(imageComfy.checkpoint) || "",
+    comfyImageWorkflowPath: str(imageComfy.customWorkflowPath) || "",
+    comfyImageNodeMapping: formatNodeMapping(imageComfy.nodeMapping),
     comfyVideoUrl: str(videoProv?.baseUrl) || "",
     comfyVideoModel: str(videoProv?.model) || "",
     comfyVideoCheckpoint: str(videoComfy.checkpoint) || "",
     comfyVideoReferenceCheckpoint: str(videoComfy.referenceCheckpoint) || "",
     comfyVideoClip: str(videoComfy.clip) || "",
     comfyVideoVae: str(videoComfy.vae) || "",
+    comfyVideoClipVision: str(videoComfy.clipVision) || "",
+    comfyVideoWorkflowPath: str(videoComfy.customWorkflowPath) || "",
+    comfyVideoNodeMapping: formatNodeMapping(videoComfy.nodeMapping),
     awsRegion: str(ai.awsRegion) || "us-east-1",
     azureFaceEndpoint: str(ai.azureFaceEndpoint) || "",
     xaiTtsVoiceId: str(ai.xaiTtsVoiceId) || "",
@@ -226,7 +265,11 @@ export function importMediaManagerAiSettings(
   // Caption endpoint field is a URL in MediaMaster settings UI; keep URL plain.
   // API keys only via *Ptr.
 
-  const merged = { ...current, ...patch };
+  // Analyze / face / NSFW / caption → deployment-global; remaining AI prefs stay on profile.
+  const analyzePatch = pickAnalyzeSettings(patch);
+  if (Object.keys(analyzePatch).length) patchAnalyzeSettings(db, analyzePatch);
+
+  const merged = stripAnalyzeSettings({ ...current, ...patch });
   db.prepare(
     `INSERT INTO profile_setting(profile_id, json) VALUES (?, ?)
      ON CONFLICT(profile_id) DO UPDATE SET json = excluded.json`,
@@ -241,6 +284,7 @@ export function importMediaManagerAiSettings(
       fields: Object.keys(patch).length,
       secrets,
       source: srcPath,
+      analyzeGlobal: true,
     }),
   );
 

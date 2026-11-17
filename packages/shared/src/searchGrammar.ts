@@ -1,5 +1,17 @@
 import type { MediaKind } from "./mediaKinds.js";
 import type { QueryFilter } from "./types.js";
+import {
+  librarySearchStateToQueryFilter,
+  parseLibrarySearchInput,
+  type SearchPerson,
+} from "./librarySearch/index.js";
+
+export type LibraryFilterOptions = {
+  people?: SearchPerson[];
+  primaryPersonId?: string;
+  familyAliases?: Record<string, string>;
+  now?: Date;
+};
 
 /** Deterministic Search Hub grammar (Assumption Q30 / spec §6.3). */
 export function parseSearchHub(input: string, now = new Date()): QueryFilter {
@@ -21,7 +33,7 @@ export function parseSearchHub(input: string, now = new Date()): QueryFilter {
   if (/^messages?$/.test(lower)) return { backupSource: "messages" };
   if (/^backup\s*music$/.test(lower)) return { kind: "audio", backupSource: "music" };
   if (/^archived?$/.test(lower)) return { archived: "only" };
-  if (/^alone$/.test(lower)) return { alone: true, hasFaces: true };
+  if (/^alone$/.test(lower)) return { alone: true, hasFaces: true, mappedPeopleCount: 1 };
 
   if (/\bhide\s*nsfw\b/.test(lower)) filter.nsfwMode = "exclude";
   if (/\bnsfw\s*only\b/.test(lower)) filter.nsfwMode = "only";
@@ -56,19 +68,10 @@ export function parseSearchHub(input: string, now = new Date()): QueryFilter {
     filter.placeCity = inPlace[1]!.trim();
   }
 
-  const withoutPerson = [...text.matchAll(/\bwithout\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)/g)].map(
-    (m) => m[1]!,
-  );
-  if (withoutPerson.length) filter.peopleExclude = withoutPerson;
-
-  const ofPeople = [...text.matchAll(/\b(?:photos?|images?|pictures?)\s+of\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)/g)].map(
-    (m) => m[1]!,
-  );
-  if (ofPeople.length) filter.peopleAny = ofPeople;
-
   if (/\balone\b/.test(lower)) {
     filter.alone = true;
     filter.hasFaces = true;
+    filter.mappedPeopleCount = 1;
   }
   if (/\bhas\s*faces?\b/.test(lower)) filter.hasFaces = true;
   if (/\bedited\b/.test(lower)) filter.editedOnly = true;
@@ -96,8 +99,6 @@ export function parseSearchHub(input: string, now = new Date()): QueryFilter {
     .replace(/\byear:\d{4}\b/gi, "")
     .replace(/\b(has\s*gps|has\s*geo|on\s*map|with\s*location|no\s*location|without\s*gps|no\s*gps)\b/gi, "")
     .replace(/\b(has\s*faces?|alone|edited(\s*only)?|hide\s*nsfw|nsfw\s*only)\b/gi, "")
-    .replace(/\bwithout\s+[A-Z][a-z]+(?:\s+[A-Z][a-z]+)?/g, "")
-    .replace(/\b(?:photos?|images?|pictures?)\s+of\s+[A-Z][a-z]+(?:\s+[A-Z][a-z]+)?/g, "")
     .replace(/\bin\s+[a-z][a-z\s-]{1,40}/gi, "")
     .replace(
       /\b(new\s*year'?s(\s*day)?|independence\s*day|halloween|thanksgiving|christmas)\b/gi,
@@ -108,6 +109,127 @@ export function parseSearchHub(input: string, now = new Date()): QueryFilter {
     .trim();
   if (free) filter.text = free;
 
+  return filter;
+}
+
+/**
+ * Natural-language library search → QueryFilter.
+ * Uses MediaManager-parity parseLibrarySearchInput, then fills gaps from the hub grammar.
+ */
+export function libraryFilter(
+  message: string,
+  nowOrOpts: Date | LibraryFilterOptions = new Date(),
+  maybeOpts?: LibraryFilterOptions,
+): QueryFilter {
+  const opts: LibraryFilterOptions =
+    nowOrOpts instanceof Date
+      ? { ...(maybeOpts ?? {}), now: nowOrOpts }
+      : { ...nowOrOpts };
+  const now = opts.now ?? new Date();
+  const people = opts.people ?? [];
+
+  const state = parseLibrarySearchInput(message, {
+    people,
+    primaryPersonId: opts.primaryPersonId,
+    familyAliases: opts.familyAliases,
+  });
+  const fromNl = librarySearchStateToQueryFilter(state, people);
+  const hub = parseSearchHub(message, now);
+
+  return mergeFilters(fromNl, hub, message, now);
+}
+
+function mergeFilters(
+  primary: QueryFilter,
+  hub: QueryFilter,
+  message: string,
+  now: Date,
+): QueryFilter {
+  const filter: QueryFilter = { ...hub, ...primary };
+
+  // Prefer resolved person IDs from NL person resolution.
+  if (primary.personIds?.length) {
+    filter.personIds = primary.personIds;
+    filter.personMatch = primary.personMatch;
+    if (primary.peopleAny) filter.peopleAny = primary.peopleAny;
+    if (primary.peopleAll) filter.peopleAll = primary.peopleAll;
+    delete filter.text;
+  }
+
+  if (primary.excludePersonIds?.length) {
+    filter.excludePersonIds = primary.excludePersonIds;
+    if (primary.peopleExclude) filter.peopleExclude = primary.peopleExclude;
+  }
+
+  if (primary.ratingMin === undefined && hub.ratingMin !== undefined) {
+    filter.ratingMin = hub.ratingMin;
+    filter.ratingMax = hub.ratingMax;
+  }
+  if (!primary.tagsAny?.length && !primary.tagsAll?.length && hub.tagsAny?.length) {
+    filter.tagsAny = hub.tagsAny;
+  }
+  if (primary.dateFrom === undefined && hub.dateFrom !== undefined) {
+    filter.dateFrom = hub.dateFrom;
+    filter.dateTo = hub.dateTo;
+  }
+  if (primary.kind === undefined && hub.kind !== undefined) filter.kind = hub.kind;
+  // Bare "photos/images" (without of/with) still imply photo kind — MediaManager parity for NL.
+  if (
+    filter.kind === undefined &&
+    /\b(photos?|pictures?|images?)\b/i.test(message) &&
+    !/\bvideos?\b/i.test(message)
+  ) {
+    filter.kind = "photo";
+  }
+  if (/\bvideos?\b/i.test(message) && filter.kind !== "audio") {
+    filter.kind = "video";
+  }
+  if (primary.hasGeo === undefined && hub.hasGeo !== undefined) filter.hasGeo = hub.hasGeo;
+  if (!primary.placeQuery && hub.placeQuery) {
+    filter.placeQuery = hub.placeQuery;
+    filter.placeCity = hub.placeCity;
+  }
+  if (primary.nsfwMode === undefined && hub.nsfwMode !== undefined) filter.nsfwMode = hub.nsfwMode;
+  if (primary.hasFaces === undefined && hub.hasFaces) filter.hasFaces = true;
+  if (primary.alone === undefined && hub.alone) {
+    filter.alone = true;
+    filter.mappedPeopleCount = hub.mappedPeopleCount ?? 1;
+  }
+  if (primary.editedOnly === undefined && hub.editedOnly) filter.editedOnly = true;
+  if (primary.backupSource === undefined && hub.backupSource) filter.backupSource = hub.backupSource;
+  if (primary.mostRecentN === undefined && hub.mostRecentN !== undefined) {
+    filter.mostRecentN = hub.mostRecentN;
+    filter.sort = hub.sort ?? filter.sort;
+  }
+  if (primary.sort === undefined && hub.sort) filter.sort = hub.sort;
+
+  // Legacy NL cleanups when free text survived without person resolution.
+  if (/\blast year\b/i.test(message) && filter.dateFrom === undefined) {
+    const y = now.getUTCFullYear() - 1;
+    filter.dateFrom = Date.UTC(y, 0, 1);
+    filter.dateTo = Date.UTC(y, 11, 31, 23, 59, 59, 999);
+  }
+
+  if (filter.text) {
+    const cleaned = filter.text
+      .replace(/^(please\s+)?(show|find|search(?: for)?|get)\s+/i, "")
+      .replace(/\bhow many\b/gi, " ")
+      .replace(/\bdo i have\b/gi, " ")
+      .replace(/\bcount\b/gi, " ")
+      .replace(/\b(photos?|pictures?|images?|videos?|clips?)\b/gi, "")
+      .replace(/\brated\s+[1-5]\b/gi, "")
+      .replace(/\b(rank|rating)\s*\d\+?/gi, "")
+      .replace(/\b(from|in|last)\s+(year|20\d{2})\b/gi, "")
+      .replace(/\b(with faces|has faces|do i have|in my library|me)\b/gi, "")
+      .replace(/[?!.]/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!cleaned || /^(from|in|of|show|find|the|my|how|many)$/i.test(cleaned)) delete filter.text;
+    else filter.text = cleaned;
+  }
+
+  // Drop disambiguation payload from browse filters unless a caller wants it.
+  // Keep it on the object for Search Hub / assistant to surface.
   return filter;
 }
 

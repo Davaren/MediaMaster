@@ -6,6 +6,8 @@ import test from "node:test";
 import { openOverlayDb } from "./db/catalog.js";
 import {
   assignFacePersonInOverlay,
+  includeFaceBackInOverlay,
+  markFaceReviewedInOverlay,
   parseExcludedPersonIds,
   rejectFacePersonInOverlay,
   serializeExcludedPersonIds,
@@ -43,6 +45,58 @@ test("rejectFacePerson appends excluded_person_ids and clears assignment", () =>
       serializeExcludedPersonIds(parseExcludedPersonIds(excludedRow.excluded_person_ids)),
       excludedRow.excluded_person_ids,
     );
+  } finally {
+    overlay.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("mark reviewed is immovable until include-back", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mm-face-"));
+  const overlay = openOverlayDb(dir, "profile-reviewed");
+  try {
+    const faceId = "face-r";
+    overlay
+      .prepare(
+        `INSERT INTO face_assignment(face_id, person_id, status, score, excluded_person_ids)
+         VALUES (?, NULL, 'unassigned', NULL, '[]')`,
+      )
+      .run(faceId);
+    markFaceReviewedInOverlay(overlay, faceId);
+    let row = overlay
+      .prepare(`SELECT status, person_id FROM face_assignment WHERE face_id = ?`)
+      .get(faceId) as { status: string; person_id: string | null };
+    assert.equal(row.status, "reviewed");
+    assert.equal(row.person_id, null);
+    includeFaceBackInOverlay(overlay, faceId);
+    const back = overlay
+      .prepare(`SELECT status FROM face_assignment WHERE face_id = ?`)
+      .get(faceId) as { status: string };
+    assert.equal(back.status, "unassigned");
+  } finally {
+    overlay.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("mark reviewed keeps an already assigned person", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mm-face-"));
+  const overlay = openOverlayDb(dir, "profile-reviewed-keep");
+  try {
+    const faceId = "face-keep";
+    const personId = "person-keep";
+    overlay
+      .prepare(
+        `INSERT INTO face_assignment(face_id, person_id, status, score, excluded_person_ids)
+         VALUES (?, ?, 'assigned', 0.8, '[]')`,
+      )
+      .run(faceId, personId);
+    markFaceReviewedInOverlay(overlay, faceId);
+    const row = overlay
+      .prepare(`SELECT status, person_id FROM face_assignment WHERE face_id = ?`)
+      .get(faceId) as { status: string; person_id: string | null };
+    assert.equal(row.person_id, personId);
+    assert.equal(row.status, "assigned");
   } finally {
     overlay.close();
     fs.rmSync(dir, { recursive: true, force: true });

@@ -45,6 +45,7 @@ import type { Supervisor } from "./supervisor.js";
 import type { WorkerClient } from "./workers.js";
 import { handleLibraryRoutes } from "./libraryRoutes.js";
 import { handleAssistantChat, handleAssistantConfirm } from "./assistantRoute.js";
+import { resolveEnhanceOrSwapPayload } from "./generateMediaResolve.js";
 import { storeSecret, deleteSecret, readSecret } from "./secrets.js";
 import {
   addKnownPassword,
@@ -62,6 +63,13 @@ import {
   scrubProfileSettingsForClient,
   WRITE_ONLY_API_KEYS,
 } from "./settingsScrub.js";
+import { saveGeneratedPreview } from "./generateSave.js";
+import {
+  isAnalyzeSettingKey,
+  loadAnalyzeSettings,
+  patchAnalyzeSettings,
+  stripAnalyzeSettings,
+} from "./analyzeSettings.js";
 
 const clientDist = resolveClientDist();
 
@@ -139,7 +147,51 @@ function loadProfileSettings(db: DeploymentDb, profileId: string): Record<string
   return {
     ...defaultProfileSettings(),
     ...(row ? (JSON.parse(row.json) as Record<string, unknown>) : {}),
+    // Analyze / face / NSFW / caption config is deployment-global.
+    ...loadAnalyzeSettings(db),
   };
+}
+
+function applyAnalyzeWriteOnlySecrets(
+  db: DeploymentDb,
+  dataDir: string,
+  merged: Record<string, unknown>,
+  body: Record<string, unknown>,
+): void {
+  for (const [plainKey, ptrKey] of Object.entries(WRITE_ONLY_API_KEYS)) {
+    if (!isAnalyzeSettingKey(ptrKey)) continue;
+    delete merged[plainKey];
+    delete merged[`${plainKey}Set`];
+    const raw = body[plainKey];
+    if (typeof raw !== "string") continue;
+    const value = raw.trim();
+    if (!value) continue;
+    const prev = typeof merged[ptrKey] === "string" ? (merged[ptrKey] as string) : null;
+    if (prev) deleteSecret(db, prev);
+    merged[ptrKey] = storeSecret(db, dataDir, value);
+  }
+}
+
+/** Parse Settings "key=nodeId" lines into a Comfy node mapping object. */
+function parseComfyNodeMapping(raw: unknown): Record<string, string> | undefined {
+  if (!raw) return undefined;
+  if (typeof raw === "object" && !Array.isArray(raw)) {
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+      if (typeof v === "string" && v.trim()) out[k] = v.trim();
+    }
+    return Object.keys(out).length ? out : undefined;
+  }
+  if (typeof raw !== "string" || !raw.trim()) return undefined;
+  const out: Record<string, string> = {};
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const eq = trimmed.indexOf("=");
+    if (eq <= 0) continue;
+    out[trimmed.slice(0, eq).trim()] = trimmed.slice(eq + 1).trim();
+  }
+  return Object.keys(out).length ? out : undefined;
 }
 
 function applyWriteOnlySecrets(
@@ -311,9 +363,11 @@ export function createGatewayServer(deps: GatewayDeps): http.Server {
         const state = url.searchParams.get("state");
         const err = url.searchParams.get("error");
         const returnOrigin = state ? peekReturnOrigin(db, state) : null;
-        const failTo = returnOrigin
-          ? `${returnOrigin}/signin?error=oauth_failed`
-          : `${publicBase}/signin?error=oauth_failed`;
+        const signInError = (error: string) =>
+          returnOrigin
+            ? `${returnOrigin}/signin?error=${encodeURIComponent(error)}`
+            : `${publicBase}/signin?error=${encodeURIComponent(error)}`;
+        const failTo = signInError("oauth_failed");
         if (err || !code || !state) {
           res.writeHead(302, { Location: failTo });
           res.end();
@@ -347,8 +401,12 @@ export function createGatewayServer(deps: GatewayDeps): http.Server {
             "Set-Cookie": `mm_session=${encodeURIComponent(sid)}; Path=/; HttpOnly; SameSite=Lax`,
           });
           res.end();
-        } catch {
-          res.writeHead(302, { Location: failTo });
+        } catch (e) {
+          const errorCode =
+            e && typeof e === "object" && "code" in e && (e as { code?: string }).code === "forbidden"
+              ? "not_allowed"
+              : "oauth_failed";
+          res.writeHead(302, { Location: signInError(errorCode) });
           res.end();
         }
         return;
@@ -591,12 +649,10 @@ export function createGatewayServer(deps: GatewayDeps): http.Server {
             sharedSecretConfigured: !!getSetting(db, "shared_secret_ptr"),
             automationProfileId: getSetting(db, "automation_profile_id") || null,
             providers: listProviders(db),
-            allowList: (
-              db.prepare(`SELECT id, value FROM allow_entry`).all() as {
-                id: string;
-                value: string;
-              }[]
-            ).map((r) => r.value),
+            allowList: db.prepare(`SELECT id, value FROM allow_entry ORDER BY value`).all() as {
+              id: string;
+              value: string;
+            }[],
           });
           return;
         }
@@ -642,15 +698,34 @@ export function createGatewayServer(deps: GatewayDeps): http.Server {
 
         if (req.method === "POST" && pathname === "/api/deployment/allow-list") {
           const body = (await readJson(req)) as { value?: string };
-          if (!body.value) {
+          const value = body.value?.trim().toLowerCase();
+          if (!value) {
             send(res, 400, apiError("invalid", "value required"));
+            return;
+          }
+          if (!value.startsWith("@") && !value.includes("@")) {
+            send(res, 400, apiError("invalid", "use an email or @domain.com"));
             return;
           }
           db.prepare(`INSERT OR IGNORE INTO allow_entry(id, value) VALUES (?, ?)`).run(
             newId(),
-            body.value,
+            value,
           );
-          send(res, 200, { ok: true });
+          send(res, 200, {
+            ok: true,
+            allowList: db.prepare(`SELECT id, value FROM allow_entry ORDER BY value`).all(),
+          });
+          return;
+        }
+
+        const allowListDelete = /^\/api\/deployment\/allow-list\/([^/]+)$/.exec(pathname);
+        if (req.method === "DELETE" && allowListDelete) {
+          const id = decodeURIComponent(allowListDelete[1]!);
+          db.prepare(`DELETE FROM allow_entry WHERE id = ?`).run(id);
+          send(res, 200, {
+            ok: true,
+            allowList: db.prepare(`SELECT id, value FROM allow_entry ORDER BY value`).all(),
+          });
           return;
         }
       }
@@ -816,6 +891,13 @@ export function createGatewayServer(deps: GatewayDeps): http.Server {
           .prepare(`SELECT id FROM profile_mount WHERE profile_id = ? AND catalog_id = ?`)
           .get(ctx.session.active_profile_id, ensured.catalogId) as { id: string } | undefined;
         if (existing) {
+          // Promote a previously mis-detected folder mount to backup when markers match.
+          if (detection) {
+            const label = body.label || detection.label || path.basename(rootPath) || "Library";
+            db.prepare(
+              `UPDATE profile_mount SET kind = 'backup', root_path = ?, label = CASE WHEN label_customized = 1 THEN label ELSE ? END, offline = ? WHERE id = ?`,
+            ).run(rootPath, label, ensured.offline ? 1 : 0, existing.id);
+          }
           const scan = await workers.catalogue(`/catalogs/${ensured.catalogId}/rescan`, {
             method: "POST",
             body: JSON.stringify({ profileId: ctx.session.active_profile_id }),
@@ -844,15 +926,17 @@ export function createGatewayServer(deps: GatewayDeps): http.Server {
         const mountId = newId();
         const label =
           body.label || detection?.label || path.basename(rootPath) || "Library";
+        const labelCustomized = body.label?.trim() ? 1 : 0;
         try {
           db.prepare(
             `INSERT INTO profile_mount(id, profile_id, catalog_id, label, label_customized, sort_order, root_path, kind, offline)
-             VALUES (?, ?, ?, ?, 0, 0, ?, ?, ?)`,
+             VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?)`,
           ).run(
             mountId,
             ctx.session.active_profile_id,
             ensured.catalogId,
             label,
+            labelCustomized,
             rootPath,
             mountKind,
             ensured.offline ? 1 : 0,
@@ -1084,7 +1168,13 @@ export function createGatewayServer(deps: GatewayDeps): http.Server {
           send(res, 404, apiError("not_found", "Location not found"));
           return;
         }
-        const r = await workers.catalogue(`/catalogs/${mount.catalog_id}/phone-browser`);
+        const qs = new URLSearchParams({
+          profileId: ctx.session.active_profile_id,
+          locationId,
+        });
+        const r = await workers.catalogue(
+          `/catalogs/${mount.catalog_id}/phone-browser?${qs.toString()}`,
+        );
         send(res, r.status, await r.json());
         return;
       }
@@ -1101,9 +1191,11 @@ export function createGatewayServer(deps: GatewayDeps): http.Server {
           return;
         }
         const rest = pathname.replace(`/api/locations/${locationId}/phone`, "");
-        const qs = url.searchParams.toString();
+        const qs = new URLSearchParams(url.searchParams);
+        qs.set("profileId", ctx.session.active_profile_id);
+        qs.set("locationId", locationId);
         const r = await workers.catalogue(
-          `/catalogs/${mount.catalog_id}/phone${rest}${qs ? `?${qs}` : ""}`,
+          `/catalogs/${mount.catalog_id}/phone${rest}?${qs.toString()}`,
         );
         if (r.headers.get("content-type")?.includes("application/octet-stream")) {
           const buf = Buffer.from(await r.arrayBuffer());
@@ -1116,6 +1208,35 @@ export function createGatewayServer(deps: GatewayDeps): http.Server {
           return;
         }
         send(res, r.status, await r.json());
+        return;
+      }
+
+      if (req.method === "PATCH" && pathname.match(/^\/api\/locations\/[^/]+$/)) {
+        const ctx = await requireSession(req, res);
+        if (!ctx) return;
+        if (toSessionResponse(db, ctx.session).role === "viewer") {
+          send(res, 403, apiError("viewer_readonly", "Viewer cannot change locations"));
+          return;
+        }
+        const locationId = pathname.split("/")[3];
+        const body = (await readJson(req)) as { label?: string };
+        const label = typeof body.label === "string" ? body.label.trim() : "";
+        if (!label) {
+          send(res, 400, apiError("invalid", "label required"));
+          return;
+        }
+        const mount = db
+          .prepare(`SELECT id FROM profile_mount WHERE id = ? AND profile_id = ?`)
+          .get(locationId, ctx.session.active_profile_id) as { id: string } | undefined;
+        if (!mount) {
+          send(res, 404, apiError("not_found", "Location not found"));
+          return;
+        }
+        db.prepare(
+          `UPDATE profile_mount SET label = ?, label_customized = 1 WHERE id = ?`,
+        ).run(label, mount.id);
+        sse.broadcast({ type: "profile.changed", profileId: ctx.session.active_profile_id });
+        send(res, 200, { ok: true, locationId: mount.id, label });
         return;
       }
 
@@ -1218,7 +1339,10 @@ export function createGatewayServer(deps: GatewayDeps): http.Server {
       if (req.method === "POST" && pathname === "/api/query") {
         const ctx = await requireSession(req, res);
         if (!ctx) return;
-        const body = (await readJson(req)) as { filter?: Record<string, unknown> };
+        const body = (await readJson(req)) as {
+          filter?: Record<string, unknown>;
+          knownRevision?: number;
+        };
         const filter = body.filter ?? {};
         let mounts = db
           .prepare(`SELECT catalog_id FROM profile_mount WHERE profile_id = ?`)
@@ -1232,6 +1356,10 @@ export function createGatewayServer(deps: GatewayDeps): http.Server {
           mounts = m ? [m] : [];
         }
         const session = toSessionResponse(db, ctx.session);
+        const knownRevision =
+          typeof body.knownRevision === "number" && Number.isFinite(body.knownRevision)
+            ? body.knownRevision
+            : undefined;
         const r = await workers.catalogue("/query", {
           method: "POST",
           body: JSON.stringify({
@@ -1239,6 +1367,7 @@ export function createGatewayServer(deps: GatewayDeps): http.Server {
             profileId: ctx.session.active_profile_id,
             filter,
             restriction: session.restriction,
+            knownRevision,
           }),
         });
         send(res, r.status, await r.json());
@@ -1271,12 +1400,13 @@ export function createGatewayServer(deps: GatewayDeps): http.Server {
         if (!ctx) return;
         const fileId = pathname.split("/")[3];
         const variant = url.searchParams.get("variant") || "original";
+        const session = toSessionResponse(db, ctx.session);
         const mounts = db
           .prepare(`SELECT catalog_id FROM profile_mount WHERE profile_id = ?`)
           .all(ctx.session.active_profile_id) as { catalog_id: string }[];
         for (const m of mounts) {
           const upstream = await workers.catalogue(
-            `/media/${fileId}?catalogId=${encodeURIComponent(m.catalog_id)}&variant=${encodeURIComponent(variant)}&profileId=${encodeURIComponent(ctx.session.active_profile_id)}`,
+            `/media/${fileId}?catalogId=${encodeURIComponent(m.catalog_id)}&variant=${encodeURIComponent(variant)}&profileId=${encodeURIComponent(ctx.session.active_profile_id)}&restriction=${encodeURIComponent(session.restriction)}`,
             { headers: rangeHeaders(req) },
           );
           if (upstream.status === 404) {
@@ -1342,11 +1472,27 @@ export function createGatewayServer(deps: GatewayDeps): http.Server {
         pathname === "/api/jobs/repair-scan" ||
         pathname === "/api/jobs/straighten" ||
         pathname === "/api/export/library" ||
+        pathname === "/api/export/merge-backups" ||
         (pathname.match(/^\/api\/people\/[^/]+\/character-sheets$/) !== null) ||
+        (pathname.match(/^\/api\/people\/[^/]+\/reference-photos$/) !== null) ||
+        (pathname.match(/^\/api\/people\/[^/]+\/photos$/) !== null) ||
+        (pathname.match(/^\/api\/people\/[^/]+\/faces$/) !== null) ||
+        (pathname.match(/^\/api\/people\/[^/]+\/similar-faces$/) !== null) ||
+        (pathname.match(/^\/api\/people\/[^/]+\/avatar$/) !== null) ||
         (pathname.match(/^\/api\/items\/[^/]+$/) !== null && req.method === "PATCH") ||
-        pathname.match(/^\/api\/items\/[^/]+\/(detail|edit|export|rotate|straighten|repair)$/) !==
+        pathname.match(/^\/api\/items\/[^/]+\/(detail|edit|export|rotate|straighten|repair|faces)$/) !==
           null ||
-        pathname.match(/^\/api\/items\/[^/]+\/edit\/revert$/) !== null
+        pathname.match(/^\/api\/items\/[^/]+\/edit\/revert$/) !== null ||
+        pathname.match(
+          /^\/api\/faces\/[^/]+\/(crop|assign|reject|unassign|matches|reviewed|include-back)$/,
+        ) !== null ||
+        pathname === "/api/faces/manual" ||
+        pathname === "/api/faces/delete-manual" ||
+        pathname === "/api/tags/suggested" ||
+        pathname === "/api/tags/accept" ||
+        pathname === "/api/tags/dismiss" ||
+        pathname === "/api/nsfw/mark-safe" ||
+        pathname === "/api/review/badge"
       ) {
         const ctx = await requireSession(req, res);
         if (!ctx) return;
@@ -1416,6 +1562,195 @@ export function createGatewayServer(deps: GatewayDeps): http.Server {
               | { catalog_id: string }
               | undefined
           )?.catalog_id;
+          if (!catalogId) {
+            send(res, 404, apiError("not_found", "Location not found for this profile"));
+            return;
+          }
+        }
+        if (!catalogId) {
+          send(
+            res,
+            400,
+            apiError("invalid", "Analyze requires a locationId or catalogId (per folder)"),
+          );
+          return;
+        }
+        const settings = loadProfileSettings(db, ctx.session.active_profile_id);
+        const captionProviderRaw =
+          typeof settings.captionProvider === "string" ? settings.captionProvider.trim() : "";
+        // Legacy MediaManager used "remote" for OpenAI-compatible / local LLM endpoints.
+        const captionProvider =
+          captionProviderRaw === "none" ||
+          captionProviderRaw === "ollama" ||
+          captionProviderRaw === "openai"
+            ? captionProviderRaw
+            : captionProviderRaw === "remote"
+              ? "openai"
+              : "openai";
+        let captionUrl =
+          typeof settings.captionEndpoint === "string" ? settings.captionEndpoint.trim() : "";
+        if (captionProvider === "none") {
+          captionUrl = "";
+        } else if (!captionUrl && (captionProvider === "ollama" || captionProviderRaw === "remote")) {
+          captionUrl = "http://127.0.0.1:11434/v1";
+        }
+        const captionKey =
+          readSecret(db, dataDir, stringOrNull(settings.captionApiKeyPtr)) ||
+          readSecret(db, dataDir, stringOrNull(settings.remoteLlmApiKeyPtr)) ||
+          undefined;
+        const captionModel =
+          typeof settings.captionVisionModel === "string" && settings.captionVisionModel.trim()
+            ? settings.captionVisionModel.trim()
+            : typeof settings.captionModel === "string" && settings.captionModel.trim()
+              ? settings.captionModel.trim()
+              : "qwen3.8:27b";
+        const captionPrompt =
+          typeof settings.captionPrompt === "string" ? settings.captionPrompt : "";
+        const minSceneTagConfidence =
+          typeof settings.minSceneTagConfidence === "number"
+            ? settings.minSceneTagConfidence
+            : 0.25;
+        const likenessPreset =
+          body.likenessPreset === "strict" ||
+          body.likenessPreset === "balanced" ||
+          body.likenessPreset === "lenient" ||
+          body.likenessPreset === "custom"
+            ? body.likenessPreset
+            : settings.likenessPreset === "strict" ||
+                settings.likenessPreset === "lenient" ||
+                settings.likenessPreset === "custom"
+              ? settings.likenessPreset
+              : "balanced";
+        const r = await workers.ai("/jobs/analyze", {
+          method: "POST",
+          body: JSON.stringify({
+            ...body,
+            catalogId,
+            profileId: ctx.session.active_profile_id,
+            captionProvider,
+            captionEndpoint: captionUrl
+              ? {
+                  url: captionUrl,
+                  apiKey: captionKey,
+                  model: captionModel,
+                  prompt: captionPrompt || undefined,
+                }
+              : undefined,
+            minSceneTagConfidence,
+            faceTier: body.faceTier ?? settings.faceTier,
+            cloudFaceProvider:
+              body.cloudFaceProvider ??
+              (typeof settings.cloudFaceProvider === "string"
+                ? settings.cloudFaceProvider
+                : "ollama"),
+            cloudFaceEndpoint: (() => {
+              const provider =
+                (typeof body.cloudFaceProvider === "string"
+                  ? body.cloudFaceProvider
+                  : typeof settings.cloudFaceProvider === "string"
+                    ? settings.cloudFaceProvider
+                    : "ollama") || "ollama";
+              if (provider !== "ollama") return undefined;
+              const assistantUrl =
+                typeof settings.assistantChatUrl === "string"
+                  ? settings.assistantChatUrl.trim()
+                  : "";
+              const url =
+                (typeof settings.cloudFaceEndpoint === "string" && settings.cloudFaceEndpoint.trim()
+                  ? settings.cloudFaceEndpoint.trim()
+                  : captionUrl || assistantUrl) || "";
+              if (!url) return undefined;
+              const model =
+                (typeof settings.cloudFaceModel === "string" && settings.cloudFaceModel.trim()
+                  ? settings.cloudFaceModel.trim()
+                  : captionModel) || "qwen3.8:27b";
+              return { url, apiKey: captionKey, model };
+            })(),
+            nsfw: body.nsfw ?? settings.nsfwEnabled !== false,
+            nsfwThreshold: body.nsfwThreshold ?? settings.nsfwThreshold,
+            videoFaceMode: body.videoFaceMode ?? settings.videoFaceMode,
+            likenessPreset,
+            autoAssignFaces:
+              body.autoAssignFaces !== undefined
+                ? !!body.autoAssignFaces
+                : !!settings.autoAssignFaces,
+            autoAssignPreview: !!body.autoAssignPreview,
+          }),
+        });
+        send(res, r.status, await r.json());
+        return;
+      }
+
+      if (req.method === "GET" && pathname === "/api/ai/models/status") {
+        const ctx = await requireSession(req, res);
+        if (!ctx) return;
+        const r = await workers.ai("/models/status");
+        send(res, r.status, await r.json());
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/api/ai/models/download-essential") {
+        const ctx = await requireSession(req, res);
+        if (!ctx) return;
+        if (toSessionResponse(db, ctx.session).role === "viewer") {
+          send(res, 403, apiError("forbidden", "Viewers cannot download models"));
+          return;
+        }
+        const r = await workers.ai("/models/download-essential", {
+          method: "POST",
+          body: JSON.stringify({ profileId: ctx.session.active_profile_id }),
+        });
+        send(res, r.status, await r.json());
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/api/ai/models/download-enhanced") {
+        const ctx = await requireSession(req, res);
+        if (!ctx) return;
+        if (toSessionResponse(db, ctx.session).role === "viewer") {
+          send(res, 403, apiError("forbidden", "Viewers cannot download models"));
+          return;
+        }
+        const r = await workers.ai("/models/download-enhanced", {
+          method: "POST",
+          body: JSON.stringify({ profileId: ctx.session.active_profile_id }),
+        });
+        send(res, r.status, await r.json());
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/api/ai/models/download-nsfw") {
+        const ctx = await requireSession(req, res);
+        if (!ctx) return;
+        if (toSessionResponse(db, ctx.session).role === "viewer") {
+          send(res, 403, apiError("forbidden", "Viewers cannot download models"));
+          return;
+        }
+        const r = await workers.ai("/models/download-nsfw", {
+          method: "POST",
+          body: JSON.stringify({ profileId: ctx.session.active_profile_id }),
+        });
+        send(res, r.status, await r.json());
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/api/ai/cluster") {
+        const ctx = await requireSession(req, res);
+        if (!ctx) return;
+        if (toSessionResponse(db, ctx.session).role === "viewer") {
+          send(res, 403, apiError("forbidden", "Viewers cannot cluster faces"));
+          return;
+        }
+        const body = (await readJson(req)) as Record<string, unknown>;
+        let catalogId = typeof body.catalogId === "string" ? body.catalogId : undefined;
+        if (!catalogId && typeof body.locationId === "string") {
+          catalogId = (
+            db
+              .prepare(`SELECT catalog_id FROM profile_mount WHERE id = ? AND profile_id = ?`)
+              .get(body.locationId, ctx.session.active_profile_id) as
+              | { catalog_id: string }
+              | undefined
+          )?.catalog_id;
         }
         if (!catalogId) {
           catalogId = (
@@ -1425,31 +1760,65 @@ export function createGatewayServer(deps: GatewayDeps): http.Server {
           )?.catalog_id;
         }
         const settings = loadProfileSettings(db, ctx.session.active_profile_id);
-        const captionUrl =
-          typeof settings.captionEndpoint === "string" ? settings.captionEndpoint.trim() : "";
-        const captionKey =
-          readSecret(db, dataDir, stringOrNull(settings.captionApiKeyPtr)) ||
-          readSecret(db, dataDir, stringOrNull(settings.remoteLlmApiKeyPtr)) ||
-          undefined;
-        const captionModel =
-          (typeof settings.captionVisionModel === "string" && settings.captionVisionModel.trim()
-            ? settings.captionVisionModel
-            : typeof settings.captionModel === "string"
-              ? settings.captionModel
-              : "") || undefined;
-        const r = await workers.ai("/jobs/analyze", {
+        const preset =
+          body.preset === "strict" ||
+          body.preset === "balanced" ||
+          body.preset === "lenient" ||
+          body.preset === "custom"
+            ? body.preset
+            : settings.likenessPreset === "strict" ||
+                settings.likenessPreset === "lenient" ||
+                settings.likenessPreset === "custom"
+              ? settings.likenessPreset
+              : "balanced";
+        const r = await workers.ai("/jobs/cluster", {
           method: "POST",
           body: JSON.stringify({
-            ...body,
-            catalogId,
             profileId: ctx.session.active_profile_id,
-            captionEndpoint: captionUrl
-              ? { url: captionUrl, apiKey: captionKey, model: captionModel }
-              : undefined,
-            faceTier: body.faceTier ?? settings.faceTier,
-            nsfw: body.nsfw ?? settings.nsfwEnabled !== false,
-            nsfwThreshold: body.nsfwThreshold ?? settings.nsfwThreshold,
-            videoFaceMode: body.videoFaceMode ?? settings.videoFaceMode,
+            catalogId,
+            preset,
+            autoAssign: body.autoAssign !== undefined ? !!body.autoAssign : !!settings.autoAssignFaces,
+          }),
+        });
+        send(res, r.status, await r.json());
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/api/ai/auto-assign") {
+        const ctx = await requireSession(req, res);
+        if (!ctx) return;
+        if (toSessionResponse(db, ctx.session).role === "viewer") {
+          send(res, 403, apiError("forbidden", "Viewers cannot auto-assign faces"));
+          return;
+        }
+        const body = (await readJson(req)) as Record<string, unknown>;
+        let catalogId = typeof body.catalogId === "string" ? body.catalogId : undefined;
+        if (!catalogId) {
+          catalogId = (
+            db
+              .prepare(`SELECT catalog_id FROM profile_mount WHERE profile_id = ? LIMIT 1`)
+              .get(ctx.session.active_profile_id) as { catalog_id: string } | undefined
+          )?.catalog_id;
+        }
+        const settings = loadProfileSettings(db, ctx.session.active_profile_id);
+        const likenessPreset =
+          body.likenessPreset === "strict" ||
+          body.likenessPreset === "balanced" ||
+          body.likenessPreset === "lenient" ||
+          body.likenessPreset === "custom"
+            ? body.likenessPreset
+            : settings.likenessPreset === "strict" ||
+                settings.likenessPreset === "lenient" ||
+                settings.likenessPreset === "custom"
+              ? settings.likenessPreset
+              : "balanced";
+        const r = await workers.ai("/jobs/auto-assign", {
+          method: "POST",
+          body: JSON.stringify({
+            profileId: ctx.session.active_profile_id,
+            catalogId,
+            previewOnly: !!body.previewOnly,
+            likenessPreset,
           }),
         });
         send(res, r.status, await r.json());
@@ -1470,10 +1839,14 @@ export function createGatewayServer(deps: GatewayDeps): http.Server {
           providerRaw === "openai" || providerRaw === "xai" || providerRaw === "comfyui"
             ? providerRaw
             : "comfyui";
-        const endpoint =
+        const endpointFromSettings =
           mode === "video"
             ? String(settings.comfyVideoUrl || "").trim()
             : String(settings.comfyImageUrl || "").trim();
+        // ComfyUI local default when Settings URL is blank but provider is Comfy.
+        const endpoint =
+          endpointFromSettings ||
+          (provider === "comfyui" ? "http://127.0.0.1:8188" : "");
         const model =
           mode === "video"
             ? String(settings.comfyVideoModel || "").trim() || undefined
@@ -1482,26 +1855,186 @@ export function createGatewayServer(deps: GatewayDeps): http.Server {
           mode === "video"
             ? String(settings.comfyVideoCheckpoint || "").trim() || undefined
             : String(settings.comfyImageCheckpoint || "").trim() || undefined;
+        const customWorkflowPath =
+          mode === "video"
+            ? String(settings.comfyVideoWorkflowPath || "").trim() || undefined
+            : String(settings.comfyImageWorkflowPath || "").trim() || undefined;
+        const nodeMapping = parseComfyNodeMapping(
+          mode === "video" ? settings.comfyVideoNodeMapping : settings.comfyImageNodeMapping,
+        );
+        const workflowPreset =
+          typeof body.workflowPreset === "string" && body.workflowPreset.trim()
+            ? body.workflowPreset.trim()
+            : model;
         const apiKey =
           (mode === "video"
             ? readSecret(db, dataDir, stringOrNull(settings.videoGenApiKeyPtr))
             : readSecret(db, dataDir, stringOrNull(settings.imageGenApiKeyPtr))) ||
           undefined;
+        let referenceImageBase64 =
+          typeof body.referenceImageBase64 === "string" ? body.referenceImageBase64 : undefined;
+        let referenceImageDataUrl =
+          typeof body.referenceImageDataUrl === "string" ? body.referenceImageDataUrl : undefined;
+        const referenceIds = Array.isArray(body.referenceIds)
+          ? body.referenceIds.filter((id): id is string => typeof id === "string" && !!id.trim())
+          : [];
+        if (referenceIds.length > 7) {
+          send(
+            res,
+            400,
+            apiError("invalid", "At most 7 reference photos are allowed (spec §15.7)"),
+          );
+          return;
+        }
+        if (mode === "video") {
+          const preset = (workflowPreset || "").trim();
+          const knownVideo =
+            !preset ||
+            preset === "wan-video" ||
+            preset === "minimax-h3" ||
+            preset === "face-swap-video" ||
+            preset.startsWith("wan-video") ||
+            preset.startsWith("minimax");
+          const providerOk = provider === "comfyui" || provider === "xai";
+          if (!providerOk || !knownVideo) {
+            send(
+              res,
+              400,
+              apiError("video_preset_unavailable", "Video preset is not available for this provider"),
+            );
+            return;
+          }
+          if (provider === "xai" && !endpoint) {
+            send(
+              res,
+              400,
+              apiError("video_preset_unavailable", "xAI video endpoint is not configured"),
+            );
+            return;
+          }
+        }
+        const activeProfileId = ctx.session.active_profile_id;
+        const mounts = db
+          .prepare(`SELECT catalog_id FROM profile_mount WHERE profile_id = ?`)
+          .all(activeProfileId) as { catalog_id: string }[];
+        const catalogIds = mounts.map((m) => m.catalog_id);
+        const editReferenceImagesBase64: string[] = [];
+        async function loadFileBase64(fileId: string): Promise<string | null> {
+          for (const m of mounts) {
+            const upstream = await workers.catalogue(
+              `/media/${fileId}?catalogId=${encodeURIComponent(m.catalog_id)}&variant=original&profileId=${encodeURIComponent(activeProfileId)}`,
+            );
+            if (upstream.status === 404) {
+              await upstream.body?.cancel().catch(() => undefined);
+              continue;
+            }
+            if (!upstream.ok) continue;
+            return Buffer.from(await upstream.arrayBuffer()).toString("base64");
+          }
+          return null;
+        }
+        if (!referenceImageBase64 && !referenceImageDataUrl && referenceIds.length) {
+          const first = await loadFileBase64(referenceIds[0]!);
+          if (first) referenceImageBase64 = first;
+          // Local Comfy likeness: extra refs fill edit/identity slots (cap already enforced).
+          if (provider === "comfyui" && mode === "image") {
+            for (const id of referenceIds.slice(1, 7)) {
+              const b64 = await loadFileBase64(id);
+              if (b64) editReferenceImagesBase64.push(b64);
+            }
+          }
+        }
+
+        const action = body.action === "enhance" || body.action === "swap" ? body.action : undefined;
+        let enhanceSwap: Awaited<ReturnType<typeof resolveEnhanceOrSwapPayload>> | null = null;
+        if (action) {
+          const sources = Array.isArray(body.sources)
+            ? (body.sources as Array<{ fileId?: string; instruction?: string; faceId?: string }>)
+            : undefined;
+          enhanceSwap = await resolveEnhanceOrSwapPayload({
+            workers,
+            profileId: ctx.session.active_profile_id,
+            catalogIds,
+            action,
+            primaryFileId:
+              typeof body.primaryFileId === "string"
+                ? body.primaryFileId
+                : typeof body.sourceFileId === "string"
+                  ? body.sourceFileId
+                  : referenceIds[0],
+            sources,
+            faceFileId: typeof body.faceFileId === "string" ? body.faceFileId : undefined,
+            faceId: typeof body.faceId === "string" ? body.faceId : undefined,
+            prompt: typeof body.prompt === "string" ? body.prompt : undefined,
+            mode,
+          });
+          if (!enhanceSwap.ok) {
+            send(res, 400, apiError("invalid", enhanceSwap.message));
+            return;
+          }
+        }
+
+        const resolvedMode = enhanceSwap?.ok ? enhanceSwap.mode : mode;
         const r = await workers.ai("/jobs/generate", {
           method: "POST",
           body: JSON.stringify({
             ...body,
-            mode,
+            mode: resolvedMode,
             profileId: ctx.session.active_profile_id,
             provider: typeof body.provider === "string" ? body.provider : provider,
             endpoint: typeof body.endpoint === "string" && body.endpoint ? body.endpoint : endpoint,
             model: typeof body.model === "string" && body.model ? body.model : model,
-            checkpoint:
-              typeof body.checkpoint === "string" && body.checkpoint ? body.checkpoint : checkpoint,
+            workflowPreset: enhanceSwap?.ok ? enhanceSwap.workflowPreset : workflowPreset,
+            customWorkflowPath: enhanceSwap?.ok
+              ? undefined
+              : typeof body.customWorkflowPath === "string" && body.customWorkflowPath.trim()
+                ? body.customWorkflowPath.trim()
+                : customWorkflowPath,
+            nodeMapping:
+              body.nodeMapping && typeof body.nodeMapping === "object"
+                ? (body.nodeMapping as Record<string, string>)
+                : nodeMapping,
+            checkpoint: enhanceSwap?.ok
+              ? undefined
+              : typeof body.checkpoint === "string" && body.checkpoint
+                ? body.checkpoint
+                : checkpoint,
             referenceCheckpoint:
-              mode === "video"
+              resolvedMode === "video" && !enhanceSwap?.ok
                 ? String(settings.comfyVideoReferenceCheckpoint || "").trim() || undefined
                 : undefined,
+            clipName:
+              resolvedMode === "video" && !enhanceSwap?.ok
+                ? String(settings.comfyVideoClip || "").trim() || undefined
+                : undefined,
+            vaeName:
+              resolvedMode === "video" && !enhanceSwap?.ok
+                ? String(settings.comfyVideoVae || "").trim() || undefined
+                : undefined,
+            clipVisionName:
+              resolvedMode === "video" && !enhanceSwap?.ok
+                ? String(settings.comfyVideoClipVision || "").trim() || undefined
+                : undefined,
+            durationSeconds:
+              typeof body.durationSeconds === "number"
+                ? body.durationSeconds
+                : resolvedMode === "video" && !enhanceSwap?.ok
+                  ? 5
+                  : undefined,
+            referenceImageBase64: enhanceSwap?.ok ? undefined : referenceImageBase64,
+            referenceImageDataUrl: enhanceSwap?.ok ? undefined : referenceImageDataUrl,
+            prompt: enhanceSwap?.ok ? enhanceSwap.prompt : body.prompt,
+            size: enhanceSwap?.ok && enhanceSwap.size ? enhanceSwap.size : body.size,
+            omitCheckpoint: enhanceSwap?.ok ? true : undefined,
+            editReferenceImagesBase64: enhanceSwap?.ok
+              ? enhanceSwap.editReferenceImagesBase64
+              : editReferenceImagesBase64.length
+                ? editReferenceImagesBase64
+                : undefined,
+            faceSwapTargetBase64: enhanceSwap?.ok ? enhanceSwap.faceSwapTargetBase64 : undefined,
+            faceSwapTargetName: enhanceSwap?.ok ? enhanceSwap.faceSwapTargetName : undefined,
+            faceSwapSourceBase64: enhanceSwap?.ok ? enhanceSwap.faceSwapSourceBase64 : undefined,
+            faceSwapSourceName: enhanceSwap?.ok ? enhanceSwap.faceSwapSourceName : undefined,
             apiKey,
           }),
         });
@@ -1512,7 +2045,29 @@ export function createGatewayServer(deps: GatewayDeps): http.Server {
       if (req.method === "POST" && pathname === "/api/ai/generate/save") {
         const ctx = await requireSession(req, res);
         if (!ctx) return;
-        send(res, 200, { ok: true, message: "Save via upload into a writable location" });
+        const body = (await readJson(req)) as {
+          url?: string;
+          prompt?: string;
+          locationId?: string;
+          fileName?: string;
+        };
+        const result = await saveGeneratedPreview({
+          db,
+          workers,
+          profileId: ctx.session.active_profile_id,
+          body,
+        });
+        if (!result.ok) {
+          send(res, result.status, apiError(result.code, result.message));
+          return;
+        }
+        send(res, 200, {
+          ok: true,
+          fileId: result.fileId,
+          uploadId: result.uploadId,
+          locationId: result.locationId,
+          relativePath: result.relativePath,
+        });
         return;
       }
 
@@ -1561,6 +2116,9 @@ export function createGatewayServer(deps: GatewayDeps): http.Server {
           name?: string;
           action?: string;
           id?: string;
+          sourceId?: string;
+          targetId?: string;
+          faceId?: string;
         };
         const r = await workers.catalogue("/people", {
           method: "POST",
@@ -1569,6 +2127,9 @@ export function createGatewayServer(deps: GatewayDeps): http.Server {
             action: body.action || "create",
             name: body.name,
             id: body.id,
+            sourceId: body.sourceId,
+            targetId: body.targetId,
+            faceId: body.faceId,
           }),
         });
         send(res, r.status, await r.json());
@@ -1601,18 +2162,31 @@ export function createGatewayServer(deps: GatewayDeps): http.Server {
         const ctx = await requireSession(req, res);
         if (!ctx) return;
         const body = (await readJson(req)) as Record<string, unknown>;
+        const analyzeBody: Record<string, unknown> = {};
+        const profileBody: Record<string, unknown> = {};
+        for (const [key, value] of Object.entries(body)) {
+          if (isAnalyzeSettingKey(key) || key === "captionApiKey") analyzeBody[key] = value;
+          else profileBody[key] = value;
+        }
+        if (Object.keys(analyzeBody).length) {
+          const analyzeMerged = { ...loadAnalyzeSettings(db), ...analyzeBody };
+          applyAnalyzeWriteOnlySecrets(db, dataDir, analyzeMerged, body);
+          patchAnalyzeSettings(db, analyzeMerged);
+        }
         const row = db
           .prepare(`SELECT json FROM profile_setting WHERE profile_id = ?`)
           .get(ctx.session.active_profile_id) as { json: string } | undefined;
-        const merged: Record<string, unknown> = {
+        const merged: Record<string, unknown> = stripAnalyzeSettings({
           ...(row ? JSON.parse(row.json) : defaultProfileSettings()),
-          ...body,
-        };
-        applyWriteOnlySecrets(db, dataDir, merged, body);
+          ...profileBody,
+        });
+        applyWriteOnlySecrets(db, dataDir, merged, profileBody);
+        // Never persist analyze keys on the profile row.
+        const profileOnly = stripAnalyzeSettings(merged);
         db.prepare(
           `INSERT INTO profile_setting(profile_id, json) VALUES (?, ?)
            ON CONFLICT(profile_id) DO UPDATE SET json = excluded.json`,
-        ).run(ctx.session.active_profile_id, JSON.stringify(merged));
+        ).run(ctx.session.active_profile_id, JSON.stringify(profileOnly));
         send(res, 200, { ok: true });
         return;
       }
@@ -1784,6 +2358,7 @@ export function createGatewayServer(deps: GatewayDeps): http.Server {
           kind?: string;
           locked?: boolean;
           reused?: boolean;
+          label?: string;
           task?: unknown;
           error?: { message?: string };
         };
@@ -1792,15 +2367,17 @@ export function createGatewayServer(deps: GatewayDeps): http.Server {
           return;
         }
         const locationId = newId();
-        const label = body.label || path.basename(body.path);
+        const label = body.label || data.label || path.basename(body.path);
+        const labelCustomized = body.label?.trim() ? 1 : 0;
         db.prepare(
           `INSERT INTO profile_mount(id, profile_id, catalog_id, label, label_customized, sort_order, root_path, kind, offline)
-           VALUES (?, ?, ?, ?, 0, ?, ?, 'backup', 0)`,
+           VALUES (?, ?, ?, ?, ?, ?, ?, 'backup', 0)`,
         ).run(
           locationId,
           ctx.session.active_profile_id,
           data.catalogId,
           label,
+          labelCustomized,
           Date.now(),
           body.path,
         );
@@ -1955,9 +2532,22 @@ async function mountNestedBackups(
     const ensured = (await ensure.json()) as { catalogId?: string };
     if (!ensured.catalogId) continue;
     const existing = db
-      .prepare(`SELECT id FROM profile_mount WHERE profile_id = ? AND catalog_id = ?`)
-      .get(profileId, ensured.catalogId) as { id: string } | undefined;
-    if (existing) continue;
+      .prepare(
+        `SELECT id, label_customized FROM profile_mount WHERE profile_id = ? AND catalog_id = ?`,
+      )
+      .get(profileId, ensured.catalogId) as
+      | { id: string; label_customized: number }
+      | undefined;
+    const preferredLabel = hit.label || path.basename(hit.path);
+    if (existing) {
+      if (!existing.label_customized && preferredLabel) {
+        db.prepare(`UPDATE profile_mount SET label = ? WHERE id = ?`).run(
+          preferredLabel,
+          existing.id,
+        );
+      }
+      continue;
+    }
     const childId = newId();
     try {
       db.prepare(
@@ -1967,7 +2557,7 @@ async function mountNestedBackups(
         childId,
         profileId,
         ensured.catalogId,
-        hit.label || path.basename(hit.path),
+        preferredLabel,
         Date.now(),
         parentMountId,
         hit.path,

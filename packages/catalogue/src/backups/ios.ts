@@ -3,7 +3,8 @@ import path from "node:path";
 import Database from "better-sqlite3";
 import { extensionOf, kindFromExtension } from "@mediamaster/shared";
 import type { DiscoverEntry } from "../scan.js";
-import { classifyIosMediaSource } from "./classify.js";
+import { classifyIosMediaSource, isSkippedBackupMediaPath } from "./classify.js";
+import type { CatalogDb } from "../db/catalog.js";
 
 export type IosMediaHit = {
   relativePath: string;
@@ -37,10 +38,12 @@ export function listIosManifestMedia(backupRoot: string): IosMediaHit[] {
   if (!fs.existsSync(dbPath)) return [];
   const db = new Database(dbPath, { readonly: true, fileMustExist: true });
   try {
+    // flags: 1 = file, 2 = directory, 4 = symlink (iOS Manifest.db / unencrypted backups)
     const rows = db
       .prepare(
         `SELECT fileID, domain, relativePath, flags FROM Files
-         WHERE relativePath IS NOT NULL AND relativePath != ''`,
+         WHERE relativePath IS NOT NULL AND relativePath != ''
+           AND flags = 1`,
       )
       .all() as Array<{ fileID: string; domain: string; relativePath: string; flags: number }>;
     const out: IosMediaHit[] = [];
@@ -56,8 +59,10 @@ export function listIosManifestMedia(backupRoot: string): IosMediaHit[] {
         size = st.size;
         mtime = Math.trunc(st.mtimeMs);
       } catch {
-        /* blob missing */
+        /* blob missing — skip so browse never shows empty tiles */
+        continue;
       }
+      if (size <= 0) continue;
       out.push({
         relativePath: row.relativePath,
         domain: row.domain,
@@ -72,6 +77,38 @@ export function listIosManifestMedia(backupRoot: string): IosMediaHit[] {
   } finally {
     db.close();
   }
+}
+
+/**
+ * Mark previously indexed iOS proxy/stub rows (thumbnails, cloud sharing, empty blobs)
+ * as missing so browse no longer shows broken tiles.
+ */
+export function healSkippedIosBackupFiles(db: CatalogDb): number {
+  const rows = db
+    .prepare(
+      `SELECT id, origin_path, size FROM file
+       WHERE missing = 0 AND origin_path IS NOT NULL AND origin_path != ''`,
+    )
+    .all() as Array<{ id: string; origin_path: string; size: number }>;
+  const mark = db.prepare(`UPDATE file SET missing = 1 WHERE id = ?`);
+  const log = db.prepare(`INSERT INTO change_log(file_id, hint) VALUES (?, 'missing')`);
+  let n = 0;
+  const tx = db.transaction(() => {
+    for (const row of rows) {
+      const origin = row.origin_path;
+      const lower = origin.toLowerCase();
+      const skip =
+        Number(row.size) <= 0 ||
+        isSkippedBackupMediaPath(origin) ||
+        (lower.includes("/photodata/") && !lower.includes("/photodata/sync/"));
+      if (!skip) continue;
+      mark.run(row.id);
+      log.run(row.id);
+      n += 1;
+    }
+  });
+  tx();
+  return n;
 }
 
 /** Convert manifest hits into discover entries for the shared scan pipeline. */

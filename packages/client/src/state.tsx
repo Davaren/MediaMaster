@@ -124,6 +124,25 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     if (!connected) return;
+
+    const isTerminal = (state: string | undefined) =>
+      state === "done" || state === "cancelled" || state === "error";
+
+    /** Drop zombie rows left behind when the gateway restarts mid-job. */
+    const reconcileRunningTasks = () => {
+      void clientApi
+        .tasks()
+        .then((r) => {
+          const running = (r.tasks ?? []).filter((t) => !isTerminal(t.state));
+          setCatalogueTasks(running.filter((t) => t.track === "catalogue"));
+          setAiTasks(running.filter((t) => t.track === "ai"));
+        })
+        .catch(() => undefined);
+    };
+
+    reconcileRunningTasks();
+    const syncTimer = window.setInterval(reconcileRunningTasks, 5000);
+
     const es = new EventSource("/api/events");
     const onTask = (raw: MessageEvent) => {
       try {
@@ -132,11 +151,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
         const setList = task.track === "catalogue" ? setCatalogueTasks : setAiTasks;
         setList((prev) => {
           const next = prev.filter((t) => t.id !== task.id);
-          if (task.state === "done" || task.state === "cancelled" || task.state === "error") {
+          if (isTerminal(task.state)) {
             setLastFinished({
               id: task.id,
               type: task.type || task.phase || "task",
-              state: task.state,
+              state: task.state as FinishedNotice["state"],
               error: task.message,
               track: task.track,
             });
@@ -166,8 +185,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
       void refreshSession();
       void refreshLocations();
     });
+    es.onopen = () => reconcileRunningTasks();
     es.onerror = () => setConnected(false);
-    return () => es.close();
+    return () => {
+      window.clearInterval(syncTimer);
+      es.close();
+    };
   }, [connected, refreshLocations, refreshSession]);
 
   const value = useMemo(

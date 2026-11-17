@@ -28,10 +28,14 @@ export async function enrichPending(
   rootPath: string,
   hooks: ScanHooks,
   priorityIds: string[] = [],
+  opts?: { maxItems?: number; maxVideoPosters?: number },
 ): Promise<void> {
   hooks.onProgress({ phase: "enriching-metadata", progress: 0.6, message: "Enriching" });
   const thumbs = cacheDir(dataDir, catalogId);
-  await writeMissingVideoPosters(db, dataDir, rootPath, thumbs, hooks, priorityIds);
+  const maxItems = opts?.maxItems;
+  const maxVideoPosters = opts?.maxVideoPosters ?? (maxItems != null ? Math.min(40, maxItems) : 40);
+  // Cap the video-first pass so large backups with slow/failing posters cannot starve photo thumbs.
+  await writeMissingVideoPosters(db, dataDir, rootPath, thumbs, hooks, priorityIds, maxVideoPosters);
 
   const updateMeta = db.prepare(`
     UPDATE file SET width = @width, height = @height, duration = @duration, capture_time = @capture_time,
@@ -53,16 +57,30 @@ export async function enrichPending(
   const existingHash = db.prepare(
     `SELECT sha256, size, mtime FROM file_hash WHERE file_id = ?`,
   );
-  const nextBatch = db.prepare(
-    `SELECT id, relative_path, kind, size, mtime, extension, is_raw, has_thumb, thumb_failed, width, height, duration
-     FROM file WHERE ${PENDING_ENRICH_WHERE}
-     ORDER BY mtime DESC LIMIT 40`,
-  );
-
+  // Prefer visible priority ids, then items still missing a thumb (photos before videos), then newest.
+  const enrichOrder = `ORDER BY
+      CASE WHEN has_thumb = 0 AND thumb_failed = 0 AND is_raw = 0 AND kind IN ('photo', 'video') THEN 0 ELSE 1 END,
+      CASE WHEN kind = 'photo' THEN 0 ELSE 1 END,
+      mtime DESC`;
   let done = 0;
   for (;;) {
     if (hooks.shouldCancel()) {
       hooks.onProgress({ phase: "cancelled", state: "cancelled" });
+      return;
+    }
+    if (maxItems != null && done >= maxItems) {
+      hooks.onProgress({
+        phase: "enriching-metadata",
+        progress: 0.95,
+        message: `Enriched ${done} (yielding)`,
+      });
+      // Still pair Live Photos on yield — backup catalogs often need origin_path stem links
+      // before full enrichment finishes.
+      try {
+        linkLivePhotos(db);
+      } catch (e) {
+        console.error("[enrich] live photo link failed", e);
+      }
       return;
     }
     while (hooks.isPaused()) {
@@ -85,23 +103,37 @@ export async function enrichPending(
       duration: number | null;
     }>;
 
+    const batchLimit =
+      maxItems != null ? Math.min(40, Math.max(1, maxItems - done)) : 40;
+
     if (priorityIds.length) {
       const placeholders = priorityIds.map(() => "?").join(",");
       rows = db
         .prepare(
           `SELECT id, relative_path, kind, size, mtime, extension, is_raw, has_thumb, thumb_failed, width, height, duration
            FROM file WHERE ${PENDING_ENRICH_WHERE}
-           ORDER BY CASE WHEN id IN (${placeholders}) THEN 0 ELSE 1 END, mtime DESC
-           LIMIT 40`,
+           ORDER BY CASE WHEN id IN (${placeholders}) THEN 0 ELSE 1 END,
+             CASE WHEN has_thumb = 0 AND thumb_failed = 0 AND is_raw = 0 AND kind IN ('photo', 'video') THEN 0 ELSE 1 END,
+             CASE WHEN kind = 'photo' THEN 0 ELSE 1 END,
+             mtime DESC
+           LIMIT ${batchLimit}`,
         )
         .all(...priorityIds) as typeof rows;
     } else {
-      rows = nextBatch.all() as typeof rows;
+      rows = db
+        .prepare(
+          `SELECT id, relative_path, kind, size, mtime, extension, is_raw, has_thumb, thumb_failed, width, height, duration
+           FROM file WHERE ${PENDING_ENRICH_WHERE}
+           ${enrichOrder}
+           LIMIT ${batchLimit}`,
+        )
+        .all() as typeof rows;
     }
     if (!rows.length) break;
 
     for (const row of rows) {
       if (hooks.shouldCancel()) return;
+      if (maxItems != null && done >= maxItems) return;
       while (hooks.isPaused()) {
         if (hooks.shouldCancel()) return;
         await new Promise((r) => setTimeout(r, 200));
@@ -119,6 +151,14 @@ export async function enrichPending(
       let videoCodec: string | null = null;
 
       try {
+        if (row.kind === "photo" || row.kind === "video") {
+          if (!fs.existsSync(abs)) {
+            db.prepare(`UPDATE file SET missing = 1 WHERE id = ?`).run(row.id);
+            log.run(row.id);
+            done += 1;
+            continue;
+          }
+        }
         if (row.kind === "photo") {
           try {
             const ex = await exifr.parse(abs, {
@@ -291,7 +331,7 @@ async function fillMissingLivePhotoMeta(
   }
 }
 
-/** Publish video poster JPEGs before content hashing so the grid can show them. */
+/** Publish a limited batch of video posters before hashing so the grid can show some soon. */
 async function writeMissingVideoPosters(
   db: CatalogDb,
   dataDir: string,
@@ -299,6 +339,7 @@ async function writeMissingVideoPosters(
   thumbs: string,
   hooks: ScanHooks,
   priorityIds: string[],
+  maxPosters = 40,
 ): Promise<void> {
   const update = db.prepare(`
     UPDATE file SET width = @width, height = @height, duration = @duration,
@@ -314,6 +355,7 @@ async function writeMissingVideoPosters(
   let done = 0;
   for (;;) {
     if (hooks.shouldCancel()) return;
+    if (done >= maxPosters) return;
     while (hooks.isPaused()) {
       if (hooks.shouldCancel()) return;
       await new Promise((r) => setTimeout(r, 200));
@@ -333,6 +375,9 @@ async function writeMissingVideoPosters(
       rows = nextBatch.all() as typeof rows;
     }
     if (!rows.length) return;
+    if (done + rows.length > maxPosters) {
+      rows = rows.slice(0, maxPosters - done);
+    }
 
     for (const row of rows) {
       if (hooks.shouldCancel()) return;

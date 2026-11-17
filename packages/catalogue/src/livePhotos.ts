@@ -9,6 +9,7 @@ const MAX_LIVE_MOTION_SECONDS = 8;
 type FileRow = {
   id: string;
   relative_path: string;
+  origin_path: string | null;
   name: string;
   extension: string;
   kind: string;
@@ -22,8 +23,14 @@ function normalizeExt(extension: string): string {
   return `.${extension.toLowerCase().replace(/^\./, "")}`;
 }
 
-function stemKey(relativePath: string): string {
-  const normalized = relativePath.replace(/\\/g, "/");
+/**
+ * Directory + basename stem used for Live Photo pairing.
+ * Phone backups store bytes under hashed relative_path; prefer origin_path
+ * (e.g. Media/DCIM/100APPLE/IMG_1.HEIC) so still/motion siblings match.
+ */
+export function stemKey(relativePath: string, originPath?: string | null): string {
+  const source = (originPath && originPath.trim()) || relativePath;
+  const normalized = source.replace(/\\/g, "/");
   const dir = path.posix.dirname(normalized);
   const stem = path.posix.basename(normalized).replace(/\.[^.]+$/, "");
   return `${dir}/${stem}`.toLowerCase();
@@ -49,7 +56,7 @@ export function linkLivePhotos(
 ): number {
   const rows = db
     .prepare(
-      `SELECT id, relative_path, name, extension, kind, content_identifier, duration
+      `SELECT id, relative_path, origin_path, name, extension, kind, content_identifier, duration
        FROM file WHERE missing = 0`,
     )
     .all() as FileRow[];
@@ -120,14 +127,14 @@ export function linkLivePhotos(
     const byStem = new Map<string, { stills: FileRow[]; motions: FileRow[] }>();
     for (const row of stillsById.values()) {
       if (pairedStill.has(row.id)) continue;
-      const key = stemKey(row.relative_path);
+      const key = stemKey(row.relative_path, row.origin_path);
       const slot = byStem.get(key) || { stills: [], motions: [] };
       slot.stills.push(row);
       byStem.set(key, slot);
     }
     for (const row of motionsById.values()) {
       if (pairedMotion.has(row.id)) continue;
-      const key = stemKey(row.relative_path);
+      const key = stemKey(row.relative_path, row.origin_path);
       const slot = byStem.get(key) || { stills: [], motions: [] };
       slot.motions.push(row);
       byStem.set(key, slot);

@@ -18,12 +18,13 @@ function insertFile(
     kind: string;
     content_identifier?: string | null;
     duration?: number | null;
+    origin_path?: string | null;
   },
 ): void {
   db.prepare(
     `INSERT INTO file(id, relative_path, name, extension, kind, size, mtime, missing, has_thumb, enriched,
-      content_identifier, duration)
-     VALUES (?, ?, ?, ?, ?, 1, 1, 0, 1, 1, ?, ?)`,
+      content_identifier, duration, origin_path)
+     VALUES (?, ?, ?, ?, ?, 1, 1, 0, 1, 1, ?, ?, ?)`,
   ).run(
     row.id,
     row.relative_path,
@@ -32,6 +33,7 @@ function insertFile(
     row.kind,
     row.content_identifier ?? null,
     row.duration ?? null,
+    row.origin_path ?? null,
   );
 }
 
@@ -119,6 +121,36 @@ test("short same-stem MOV without identifiers pairs", () => {
     kind: "video",
     content_identifier: "",
     duration: 3,
+  });
+  assert.equal(linkLivePhotos(db), 1);
+  const still = db.prepare(`SELECT live_companion_id FROM file WHERE id = 'still1'`).get() as {
+    live_companion_id: string | null;
+  };
+  assert.equal(still.live_companion_id, "mov1");
+  db.close();
+});
+
+test("iOS backup hashed relative_path pairs via origin_path stem", () => {
+  const data = fs.mkdtempSync(path.join(os.tmpdir(), "mm-live-"));
+  const db = openCatalogDb(data, "c3b");
+  insertFile(db, {
+    id: "still1",
+    relative_path: "26/26f7b8297ce856d112113073219ce424c7a1128b",
+    name: "IMG_0008.HEIC",
+    extension: "heic",
+    kind: "photo",
+    content_identifier: "",
+    origin_path: "Media/DCIM/100APPLE/IMG_0008.HEIC",
+  });
+  insertFile(db, {
+    id: "mov1",
+    relative_path: "d3/d38f5e4d98ff9e9c4d22b299cdf4910ac2631721",
+    name: "IMG_0008.MOV",
+    extension: "mov",
+    kind: "video",
+    content_identifier: "",
+    duration: 2.1,
+    origin_path: "Media/DCIM/100APPLE/IMG_0008.MOV",
   });
   assert.equal(linkLivePhotos(db), 1);
   const still = db.prepare(`SELECT live_companion_id FROM file WHERE id = 'still1'`).get() as {

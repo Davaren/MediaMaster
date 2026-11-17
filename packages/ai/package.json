@@ -5,7 +5,7 @@
   "type": "module",
   "main": "./dist/index.js",
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.json && node scripts/copy-workflows.mjs",
     "dev": "tsx watch src/main.ts",
     "start": "node dist/main.js",
     "typecheck": "tsc -p tsconfig.json --noEmit",
@@ -13,6 +13,10 @@
   },
   "dependencies": {
     "@mediamaster/shared": "0.1.0"
+  },
+  "optionalDependencies": {
+    "onnxruntime-node": "^1.31.0",
+    "sharp": "^0.33.5"
   },
   "devDependencies": {
     "@types/node": "^22.13.10",

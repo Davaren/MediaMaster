@@ -90,3 +90,26 @@ test("enrichPending stores a jpeg thumb for BMP", async (t) => {
   assert.ok(fs.existsSync(thumb));
   db.close();
 });
+
+test("writePhotoThumbnail decodes HEIC via heic-convert", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mm-heic-"));
+  const heic = path.join(dir, "sample.heic");
+  try {
+    const res = await fetch("https://loremfile.dev/heic/sample.heic");
+    if (!res.ok) {
+      t.skip(`sample HEIC download failed: ${res.status}`);
+      return;
+    }
+    fs.writeFileSync(heic, Buffer.from(await res.arrayBuffer()));
+  } catch (e) {
+    t.skip(`sample HEIC unavailable: ${e instanceof Error ? e.message : e}`);
+    return;
+  }
+  const thumb = path.join(dir, "thumb.jpg");
+  const dims = await writePhotoThumbnail(heic, ".heic", thumb);
+  assert.equal(dims.width, 640);
+  assert.equal(dims.height, 480);
+  const bytes = fs.readFileSync(thumb);
+  assert.equal(bytes[0], 0xff);
+  assert.equal(bytes[1], 0xd8);
+});

@@ -2,8 +2,10 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   DEFAULT_IGNORE_NAMES,
+  isNsfwContentTag,
   needsImageProxy,
   newId,
+  NSFW_CONTENT_TAGS,
   type AlbumSummary,
   type CollectionSummary,
   type EditDocument,
@@ -40,8 +42,9 @@ import {
 } from "./albums.js";
 import { openCatalogDb, openOverlayDb, cacheDir, type CatalogDb } from "./db/catalog.js";
 import { enrichPending, PENDING_ENRICH_WHERE } from "./enrich.js";
+import { writeDisplayJpeg, writePhotoThumbnail } from "./imageDecode.js";
 import { batchOverlay, listTagSuggestions, patchOverlay, type OverlayPatch } from "./overlays.js";
-import { getItem, getItemDetail, queryCatalog } from "./query.js";
+import { fileIdsForPersonIds, getItem, getItemDetail, queryCatalog, queryPersonPreview } from "./query.js";
 import {
   addToStack,
   createStack,
@@ -75,6 +78,7 @@ import {
   findNestedBackupRoots,
   getRememberedPassword,
   getUnlockCheckpoint,
+  healSkippedIosBackupFiles,
   runBruteForce,
   seedFingerprint,
   setRememberedPassword,
@@ -86,15 +90,28 @@ import {
 import { materializeBackupForScan, resolveCatalogMediaRoot } from "./backups/materialize.js";
 import { applyPhotosSqliteFallback } from "./backups/photosDb.js";
 import { linkMessageAttachments } from "./backups/messageLink.js";
+import { linkLivePhotos } from "./livePhotos.js";
+import type { IosDecryptContext } from "./backups/iosDecrypt.js";
 import { phoneBrowserPayload, type PhoneBrowserPayload } from "./backups/phoneBrowser.js";
 import {
+  getPhoneCalendarEvent,
+  getPhoneContact,
+  getPhoneNote,
   listAppChats,
   listAppFiles,
+  listChatMedia,
   listChatMessages,
   listPhoneCategory,
   mediaRootFor,
   resolveAppFilePath,
+  resolveMessageOrigin,
+  type MessageOrigin,
+  type PhoneCalendarDetail,
+  type PhoneChatMediaResult,
+  type PhoneChatMessagesResult,
+  type PhoneContactDetail,
   type PhoneListItem,
+  type PhoneNoteDetail,
 } from "./backups/phoneData.js";
 import {
   findExactDuplicates,
@@ -114,7 +131,7 @@ import {
   saveEditProject,
   straightenInPlace,
 } from "./edit.js";
-import { exportLibraryPackage } from "./exportLibrary.js";
+import { exportLibraryPackage, mergeBackupExportPackages } from "./exportLibrary.js";
 import {
   applyOrganizePlan,
   applySendCopyPlan,
@@ -134,13 +151,54 @@ import {
   updateCharacterSheet,
   type CharacterSheet,
 } from "./characterSheet.js";
+import {
+  copyPersonAvatarFile,
+  deletePersonAvatarFile,
+  ensurePersonAvatarDir,
+  facesForFile,
+  findFileCatalog,
+  listPersonFaces,
+  loadFaceCropForId,
+  personAvatarPath,
+  referencePhotosForPerson,
+  type FileFace,
+  type PersonFacesSummary,
+  type PersonReferencePhoto,
+} from "./faceReference.js";
 import { ingestUploadFile } from "./upload.js";
 import { stopAllWatches, stopWatch, watchMount } from "./watch.js";
 import {
   assignFacePersonInOverlay,
   rejectFacePersonInOverlay,
   tryAutoAssignFaceInOverlay,
+  parseExcludedPersonIds,
+  markFaceReviewedInOverlay,
+  includeFaceBackInOverlay,
+  unassignFacePersonInOverlay,
 } from "./faceAssignment.js";
+import {
+  deletePersonFileTagsForPerson,
+  listPersonFileTags,
+  reassignPersonFileTags,
+  tagPersonOnFile as tagPersonOnFileInOverlay,
+  untagPersonOnFile as untagPersonOnFileInOverlay,
+  type PersonFileTag,
+} from "./personFileTag.js";
+import {
+  LIKENESS_PRESETS,
+  base64ToEmbedding,
+  bufferToEmbedding,
+  cosineSimilarity,
+  embeddingToBuffer,
+  minReviewSuggestScore,
+  personCentroid,
+  planFaceClusters,
+  isUnnamedPersonName,
+  planUnnamedNames,
+  rankFaceMatches,
+  type LikenessThresholds,
+  type PersonMatchCandidate,
+} from "./faceCluster.js";
 
 export type ProgressListener = (event: {
   type: "task.progress" | "task.finished" | "catalog.changed" | "upload.progress";
@@ -212,57 +270,68 @@ export class CatalogService {
   }
 
   private async enrichBacklog(rows: { id: string; root_path: string }[]): Promise<void> {
-    for (const row of rows) {
-      while (this.active) {
-        await new Promise((r) => setTimeout(r, 400));
-      }
-      if (!fs.existsSync(row.root_path)) continue;
-      const db = this.getCatalogDb(row.id);
-      const pending = (
-        db.prepare(`SELECT COUNT(*) AS c FROM file WHERE ${PENDING_ENRICH_WHERE}`).get() as {
-          c: number;
+    // Round-robin catalogs with a per-pass item cap so one huge backup cannot starve others.
+    const slice = 80;
+    let progressed = true;
+    while (progressed) {
+      progressed = false;
+      for (const row of rows) {
+        while (this.active) {
+          await new Promise((r) => setTimeout(r, 400));
         }
-      ).c;
-      if (!pending) continue;
-      const taskId = newId();
-      const profileId = "";
-      this.active = { taskId, catalogId: row.id, profileId, cancel: false, taskType: "source_scan" };
-      const hooks = {
-        onProgress: (p: Partial<TaskProgress> & { phase: string }) => {
-          this.emitTask(
-            p.state === "done" || p.state === "cancelled" || p.state === "error"
-              ? "task.finished"
-              : "task.progress",
-            this.taskSnapshot(
-              taskId,
-              row.id,
-              profileId,
-              (p.state as TaskProgress["state"]) ?? "running",
-              p.phase,
-              p.progress,
-              p.message,
-            ),
-          );
-        },
-        shouldCancel: () => this.active?.cancel === true && this.active.taskId === taskId,
-        isPaused: () => this.paused,
-      };
-      try {
-        await enrichPending(db, this.dataDir, row.id, row.root_path, hooks, this.priorityIds);
-        const revision = (
-          db.prepare(`SELECT COALESCE(MAX(revision), 0) AS r FROM change_log`).get() as { r: number }
-        ).r;
-        this.onEvent({
-          type: "catalog.changed",
-          profileId,
-          revision,
-          hints: ["metadata"],
-          reset: false,
-        });
-      } catch (e) {
-        console.error(`[catalogue] enrich backlog failed for ${row.id}:`, e);
-      } finally {
-        if (this.active?.taskId === taskId) this.active = null;
+        if (!fs.existsSync(row.root_path)) continue;
+        const db = this.getCatalogDb(row.id);
+        const pending = (
+          db.prepare(`SELECT COUNT(*) AS c FROM file WHERE ${PENDING_ENRICH_WHERE}`).get() as {
+            c: number;
+          }
+        ).c;
+        if (!pending) continue;
+        progressed = true;
+        const taskId = newId();
+        const profileId = "";
+        this.active = { taskId, catalogId: row.id, profileId, cancel: false, taskType: "source_scan" };
+        const hooks = {
+          onProgress: (p: Partial<TaskProgress> & { phase: string }) => {
+            this.emitTask(
+              p.state === "done" || p.state === "cancelled" || p.state === "error"
+                ? "task.finished"
+                : "task.progress",
+              this.taskSnapshot(
+                taskId,
+                row.id,
+                profileId,
+                (p.state as TaskProgress["state"]) ?? "running",
+                p.phase,
+                p.progress,
+                p.message,
+              ),
+            );
+          },
+          shouldCancel: () => this.active?.cancel === true && this.active.taskId === taskId,
+          isPaused: () => this.paused,
+        };
+        try {
+          await enrichPending(db, this.dataDir, row.id, row.root_path, hooks, this.priorityIds, {
+            maxItems: slice,
+          });
+          const revision = (
+            db.prepare(`SELECT COALESCE(MAX(revision), 0) AS r FROM change_log`).get() as {
+              r: number;
+            }
+          ).r;
+          this.onEvent({
+            type: "catalog.changed",
+            profileId,
+            revision,
+            hints: ["metadata"],
+            reset: false,
+          });
+        } catch (e) {
+          console.error(`[catalogue] enrich backlog failed for ${row.id}:`, e);
+        } finally {
+          if (this.active?.taskId === taskId) this.active = null;
+        }
       }
     }
   }
@@ -310,6 +379,7 @@ export class CatalogService {
     kind: string;
     locked: boolean;
     indexesLibraryMedia: boolean;
+    label: string;
   } {
     const detected = detectBackupRoot(rootPath);
     if (!detected) {
@@ -334,23 +404,243 @@ export class CatalogService {
       kind: detected.kind,
       locked: detected.locked,
       indexesLibraryMedia: detected.indexesLibraryMedia,
+      label: detected.label,
     };
   }
 
-  listPeople(profileId: string): Array<{ id: string; name: string; photoCount: number }> {
+  listPeople(
+    profileId: string,
+  ): Array<{
+    id: string;
+    name: string;
+    photoCount: number;
+    thumbnailFaceId: string | null;
+    hasAvatar: boolean;
+  }> {
     const overlay = this.getOverlayDb(profileId);
-    const rows = overlay.prepare(`SELECT id, name FROM person ORDER BY name`).all() as Array<{
+    const existing = this.collectExistingFaceIds();
+    this.pruneOrphanFaceAssignments(overlay, existing);
+    const faceCounts = new Map<string, { cnt: number; anyFaceId: string | null }>();
+    const assigned = overlay
+      .prepare(
+        `SELECT person_id, face_id FROM face_assignment
+         WHERE status = 'assigned' AND person_id IS NOT NULL`,
+      )
+      .all() as Array<{ person_id: string; face_id: string }>;
+    for (const row of assigned) {
+      if (!existing.has(row.face_id)) continue;
+      const cur = faceCounts.get(row.person_id) ?? { cnt: 0, anyFaceId: null };
+      cur.cnt += 1;
+      if (!cur.anyFaceId) cur.anyFaceId = row.face_id;
+      faceCounts.set(row.person_id, cur);
+    }
+    const tagCounts = new Map<string, number>();
+    for (const row of overlay
+      .prepare(`SELECT person_id, COUNT(*) AS tag_cnt FROM person_file_tag GROUP BY person_id`)
+      .all() as Array<{ person_id: string; tag_cnt: number }>) {
+      tagCounts.set(row.person_id, row.tag_cnt);
+    }
+    const rows = overlay
+      .prepare(
+        `SELECT id, name, thumbnail_face_id, avatar_embedding FROM person ORDER BY name`,
+      )
+      .all() as Array<{
       id: string;
       name: string;
+      thumbnail_face_id: string | null;
+      avatar_embedding: Buffer | null;
     }>;
     return rows.map((r) => {
-      const count = (
-        overlay
-          .prepare(`SELECT COUNT(*) AS c FROM face_assignment WHERE person_id = ?`)
-          .get(r.id) as { c: number }
-      ).c;
-      return { id: r.id, name: r.name, photoCount: count };
+      const faces = faceCounts.get(r.id);
+      const photoCount = (faces?.cnt ?? 0) + (tagCounts.get(r.id) ?? 0);
+      const thumb =
+        r.thumbnail_face_id && existing.has(r.thumbnail_face_id)
+          ? r.thumbnail_face_id
+          : faces?.anyFaceId ?? null;
+      const hasFile = fs.existsSync(personAvatarPath(this.dataDir, profileId, r.id));
+      return {
+        id: r.id,
+        name: r.name,
+        photoCount,
+        thumbnailFaceId: thumb,
+        hasAvatar: hasFile || !!r.avatar_embedding,
+      };
     });
+  }
+
+  private catalogDbEntries(): Array<{ catalogId: string; db: CatalogDb; rootPath: string }> {
+    const rows = this.registry
+      .prepare(`SELECT id, root_path FROM catalog_registry`)
+      .all() as Array<{ id: string; root_path: string }>;
+    return rows.map((row) => ({
+      catalogId: row.id,
+      db: this.getCatalogDb(row.id),
+      rootPath: row.root_path,
+    }));
+  }
+
+  facesForFile(profileId: string, fileId: string): FileFace[] {
+    return facesForFile(this.getOverlayDb(profileId), this.catalogDbEntries(), fileId);
+  }
+
+  listPersonTagsForFile(profileId: string, fileId: string): PersonFileTag[] {
+    return listPersonFileTags(this.getOverlayDb(profileId), fileId);
+  }
+
+  tagPersonOnFile(profileId: string, fileId: string, personId: string): void {
+    tagPersonOnFileInOverlay(this.getOverlayDb(profileId), fileId, personId);
+  }
+
+  untagPersonOnFile(profileId: string, fileId: string, personId: string): void {
+    untagPersonOnFileInOverlay(this.getOverlayDb(profileId), fileId, personId);
+  }
+
+  listPersonFaces(profileId: string, personId: string): PersonFacesSummary {
+    return listPersonFaces(this.getOverlayDb(profileId), this.catalogDbEntries(), personId);
+  }
+
+  referencePhotosForPerson(
+    profileId: string,
+    personId: string,
+    excludeFileId?: string,
+  ): PersonReferencePhoto[] {
+    return referencePhotosForPerson(
+      this.getOverlayDb(profileId),
+      this.catalogDbEntries(),
+      personId,
+      excludeFileId,
+    );
+  }
+
+  /**
+   * Fast path for People detail photo grid — assigned faces and file tags,
+   * SQL-limited, no browse cache / full lookup materialization.
+   */
+  listPersonPhotos(
+    profileId: string,
+    personId: string,
+    opts: { limit?: number; offset?: number; sort?: "newest" | "oldest" } = {},
+  ): { items: ItemSummary[]; total: number } {
+    const overlay = this.getOverlayDb(profileId);
+    const limit = Math.min(Math.max(opts.limit ?? 48, 1), 10_000);
+    const offset = Math.max(opts.offset ?? 0, 0);
+    const sort = opts.sort === "oldest" ? "oldest" : "newest";
+    const entries = this.catalogDbEntries();
+
+    if (entries.length === 1) {
+      const { catalogId, db } = entries[0]!;
+      return queryPersonPreview(db, overlay, catalogId, personId, { limit, offset, sort });
+    }
+
+    const ranked: Array<{ catalogId: string; fileId: string; mtime: number }> = [];
+    for (const { catalogId, db } of entries) {
+      const fileIds = fileIdsForPersonIds(db, overlay, [personId]);
+      if (!fileIds.size) continue;
+      const ids = [...fileIds];
+      const chunkSize = 900;
+      for (let i = 0; i < ids.length; i += chunkSize) {
+        const chunk = ids.slice(i, i + chunkSize);
+        const placeholders = chunk.map(() => "?").join(",");
+        const rows = db
+          .prepare(`SELECT id, mtime FROM file WHERE id IN (${placeholders})`)
+          .all(...chunk) as Array<{ id: string; mtime: number }>;
+        for (const row of rows) {
+          ranked.push({ catalogId, fileId: row.id, mtime: row.mtime });
+        }
+      }
+    }
+    ranked.sort((a, b) => (sort === "oldest" ? a.mtime - b.mtime : b.mtime - a.mtime));
+    const total = ranked.length;
+    const page = ranked.slice(offset, offset + limit);
+    if (!page.length) return { items: [], total };
+
+    const byCatalog = new Map<string, string[]>();
+    for (const row of page) {
+      const list = byCatalog.get(row.catalogId) ?? [];
+      list.push(row.fileId);
+      byCatalog.set(row.catalogId, list);
+    }
+    const byKey = new Map<string, ItemSummary>();
+    for (const { catalogId, db } of entries) {
+      const ids = byCatalog.get(catalogId);
+      if (!ids?.length) continue;
+      const placeholders = ids.map(() => "?").join(",");
+      const rows = db
+        .prepare(
+          `SELECT id, relative_path, name, kind, size, mtime, width, height, duration, capture_time,
+                  missing, is_raw, has_thumb
+           FROM file WHERE id IN (${placeholders})`,
+        )
+        .all(...ids) as Array<{
+        id: string;
+        relative_path: string;
+        name: string;
+        kind: ItemSummary["kind"];
+        size: number;
+        mtime: number;
+        width: number | null;
+        height: number | null;
+        duration: number | null;
+        capture_time: number | null;
+        missing: number;
+        is_raw: number;
+        has_thumb: number;
+      }>;
+      for (const r of rows) {
+        byKey.set(`${catalogId}:${r.id}`, {
+          id: r.id,
+          catalogId,
+          relativePath: r.relative_path,
+          name: r.name,
+          kind: r.kind,
+          size: r.size,
+          mtime: r.mtime,
+          width: r.width,
+          height: r.height,
+          duration: r.duration,
+          captureTime: r.capture_time,
+          rating: null,
+          caption: null,
+          notes: null,
+          tags: [],
+          archived: false,
+          gpsLat: null,
+          gpsLon: null,
+          missing: !!r.missing,
+          raw: !!r.is_raw,
+          hasThumb: !!r.has_thumb,
+          nsfw: false,
+        });
+      }
+    }
+
+    const items = page
+      .map((r) => byKey.get(`${r.catalogId}:${r.fileId}`))
+      .filter((x): x is ItemSummary => !!x);
+    return { items, total };
+  }
+
+  async faceCropPng(profileId: string, faceId: string): Promise<{
+    buffer: Buffer;
+    fileId: string;
+    catalogId: string;
+  } | null> {
+    return loadFaceCropForId({
+      dataDir: this.dataDir,
+      overlay: this.getOverlayDb(profileId),
+      catalogDbs: this.catalogDbEntries(),
+      faceId,
+    });
+  }
+
+  resolveLibraryFile(
+    fileId: string,
+  ): { catalogId: string; absPath: string; name: string; kind: string } | null {
+    const found = findFileCatalog(this.catalogDbEntries(), fileId);
+    if (!found) return null;
+    const absPath = path.join(found.rootPath, found.relativePath);
+    if (!fs.existsSync(absPath)) return null;
+    return { catalogId: found.catalogId, absPath, name: found.name, kind: found.kind };
   }
 
   createPerson(profileId: string, name: string): { id: string; name: string } {
@@ -371,7 +661,151 @@ export class CatalogService {
   deletePerson(profileId: string, id: string): void {
     const overlay = this.getOverlayDb(profileId);
     overlay.prepare(`UPDATE face_assignment SET person_id = NULL, status = 'unassigned' WHERE person_id = ?`).run(id);
+    deletePersonFileTagsForPerson(overlay, id);
     overlay.prepare(`DELETE FROM person WHERE id = ?`).run(id);
+    deletePersonAvatarFile(this.dataDir, profileId, id);
+  }
+
+  /** Delete cluster placeholders named Unnamed / Unnamed N. Faces return to unassigned. */
+  deleteUnnamedPeople(profileId: string): { deleted: number } {
+    const overlay = this.getOverlayDb(profileId);
+    const rows = overlay.prepare(`SELECT id, name FROM person`).all() as Array<{
+      id: string;
+      name: string;
+    }>;
+    let deleted = 0;
+    for (const row of rows) {
+      if (!isUnnamedPersonName(row.name)) continue;
+      this.deletePerson(profileId, row.id);
+      deleted += 1;
+    }
+    return { deleted };
+  }
+
+  /** Locate a face embedding across open catalogs. */
+  private findFaceEmbedding(faceId: string): Float32Array | null {
+    for (const { db } of this.catalogDbEntries()) {
+      const row = db
+        .prepare(`SELECT embedding FROM face_detection WHERE id = ?`)
+        .get(faceId) as { embedding: Buffer | null } | undefined;
+      if (!row) continue;
+      const emb = bufferToEmbedding(row.embedding);
+      if (emb) return emb;
+    }
+    return null;
+  }
+
+  private readPersonAvatarSeed(
+    overlay: CatalogDb,
+    personId: string,
+  ): Float32Array | null {
+    const row = overlay
+      .prepare(`SELECT avatar_embedding FROM person WHERE id = ?`)
+      .get(personId) as { avatar_embedding: Buffer | null } | undefined;
+    return bufferToEmbedding(row?.avatar_embedding ?? null);
+  }
+
+  private loadPersonSeedEmbeddings(overlay: CatalogDb): Map<string, Float32Array> {
+    const seeds = new Map<string, Float32Array>();
+    const rows = overlay
+      .prepare(`SELECT id, avatar_embedding FROM person WHERE avatar_embedding IS NOT NULL`)
+      .all() as Array<{ id: string; avatar_embedding: Buffer }>;
+    for (const row of rows) {
+      const emb = bufferToEmbedding(row.avatar_embedding);
+      if (emb) seeds.set(row.id, emb);
+    }
+    return seeds;
+  }
+
+  /**
+   * Persist durable avatar seed (embedding + crop) from a face detection.
+   * Does not require the face to remain assigned afterward.
+   */
+  async snapshotPersonAvatar(profileId: string, personId: string, faceId: string): Promise<void> {
+    const overlay = this.getOverlayDb(profileId);
+    const person = overlay.prepare(`SELECT id FROM person WHERE id = ?`).get(personId);
+    if (!person) {
+      throw Object.assign(new Error("Person not found"), { code: "not_found" });
+    }
+    const emb = this.findFaceEmbedding(faceId);
+    if (!emb) {
+      throw Object.assign(new Error("Face has no embedding to use as avatar seed"), {
+        code: "invalid",
+      });
+    }
+    overlay
+      .prepare(
+        `UPDATE person SET avatar_embedding = ?, avatar_updated_at = ?, thumbnail_face_id = ?
+         WHERE id = ?`,
+      )
+      .run(embeddingToBuffer(emb), Date.now(), faceId, personId);
+
+    try {
+      const crop = await loadFaceCropForId({
+        dataDir: this.dataDir,
+        overlay,
+        catalogDbs: this.catalogDbEntries(),
+        faceId,
+      });
+      if (crop?.buffer?.length) {
+        ensurePersonAvatarDir(this.dataDir, profileId);
+        fs.writeFileSync(personAvatarPath(this.dataDir, profileId, personId), crop.buffer);
+      }
+    } catch {
+      /* crop generation is best-effort; embedding seed is what matching needs */
+    }
+  }
+
+  async setPersonThumbnailFace(
+    profileId: string,
+    personId: string,
+    faceId: string,
+  ): Promise<void> {
+    const overlay = this.getOverlayDb(profileId);
+    const person = overlay.prepare(`SELECT id FROM person WHERE id = ?`).get(personId);
+    if (!person) {
+      throw Object.assign(new Error("Person not found"), { code: "not_found" });
+    }
+    const face = overlay
+      .prepare(`SELECT 1 AS ok FROM face_assignment WHERE face_id = ? AND person_id = ?`)
+      .get(faceId, personId);
+    if (!face) {
+      throw Object.assign(new Error("Face is not assigned to this person"), { code: "invalid" });
+    }
+    await this.snapshotPersonAvatar(profileId, personId, faceId);
+  }
+
+  /** Move all assignments from source onto target, then delete source. */
+  mergePeople(profileId: string, sourceId: string, targetId: string): void {
+    if (sourceId === targetId) {
+      throw Object.assign(new Error("Cannot merge a person into themselves"), { code: "invalid" });
+    }
+    const overlay = this.getOverlayDb(profileId);
+    const source = overlay
+      .prepare(`SELECT id, avatar_embedding, avatar_updated_at FROM person WHERE id = ?`)
+      .get(sourceId) as
+      | { id: string; avatar_embedding: Buffer | null; avatar_updated_at: number | null }
+      | undefined;
+    const target = overlay
+      .prepare(`SELECT id, avatar_embedding FROM person WHERE id = ?`)
+      .get(targetId) as { id: string; avatar_embedding: Buffer | null } | undefined;
+    if (!source || !target) {
+      throw Object.assign(new Error("Person not found"), { code: "not_found" });
+    }
+    overlay
+      .prepare(`UPDATE face_assignment SET person_id = ? WHERE person_id = ?`)
+      .run(targetId, sourceId);
+    reassignPersonFileTags(overlay, sourceId, targetId);
+    if (!target.avatar_embedding && source.avatar_embedding) {
+      overlay
+        .prepare(
+          `UPDATE person SET avatar_embedding = ?, avatar_updated_at = ? WHERE id = ?`,
+        )
+        .run(source.avatar_embedding, source.avatar_updated_at ?? Date.now(), targetId);
+      copyPersonAvatarFile(this.dataDir, profileId, sourceId, targetId);
+    }
+    overlay.prepare(`DELETE FROM person WHERE id = ?`).run(sourceId);
+    deletePersonAvatarFile(this.dataDir, profileId, sourceId);
   }
 
   bumpMountCount(catalogId: string, delta: number): number {
@@ -450,16 +884,40 @@ export class CatalogService {
     };
   }
 
-  phoneBrowserForCatalog(catalogId: string): PhoneBrowserPayload {
+  private iosDecryptContext(
+    catalogId: string,
+    profileId?: string | null,
+    locationId?: string | null,
+  ): IosDecryptContext | null {
+    const info = this.catalogInfo(catalogId);
+    if (!info) return null;
+    let password: string | null = null;
+    if (profileId && locationId) {
+      password = getRememberedPassword(this.getOverlayDb(profileId), this.dataDir, locationId);
+    }
+    return {
+      backupRoot: info.rootPath,
+      dataDir: this.dataDir,
+      catalogId,
+      password,
+    };
+  }
+
+  phoneBrowserForCatalog(
+    catalogId: string,
+    opts: { profileId?: string; locationId?: string } = {},
+  ): PhoneBrowserPayload {
     const info = this.catalogInfo(catalogId);
     if (!info) throw Object.assign(new Error("not_found"), { code: "not_found" });
     const kind = (info.backupKind as BackupKind | null) ?? detectBackupRoot(info.rootPath)?.kind;
+    const decrypt = this.iosDecryptContext(catalogId, opts.profileId, opts.locationId);
     return phoneBrowserPayload(
       this.getCatalogDb(catalogId),
       info.rootPath,
       kind ?? undefined,
       this.dataDir,
       catalogId,
+      decrypt,
     );
   }
 
@@ -467,37 +925,167 @@ export class CatalogService {
     catalogId: string,
     category: PhoneBrowserCategory,
     search?: string,
+    opts: { profileId?: string; locationId?: string } = {},
   ): PhoneListItem[] {
     const info = this.catalogInfo(catalogId);
     if (!info) throw Object.assign(new Error("not_found"), { code: "not_found" });
     const kind = (info.backupKind as BackupKind | null) ?? detectBackupRoot(info.rootPath)?.kind;
     const mediaRoot = mediaRootFor(this.getCatalogDb(catalogId), this.dataDir, catalogId, info.rootPath);
+    const decrypt = this.iosDecryptContext(catalogId, opts.profileId, opts.locationId);
     return listPhoneCategory(category, {
       backupRoot: info.rootPath,
       mediaRoot,
       kind,
       search,
       catalogDb: this.getCatalogDb(catalogId),
+      decrypt,
     });
   }
 
-  phoneChatMessages(catalogId: string, chatId: string, opts: { beforeId?: string; limit?: number } = {}) {
+  phoneChatMessages(
+    catalogId: string,
+    chatId: string,
+    opts: {
+      beforeId?: string;
+      afterId?: string;
+      aroundId?: string;
+      aroundFileId?: string;
+      limit?: number;
+      profileId?: string;
+      locationId?: string;
+    } = {},
+  ): PhoneChatMessagesResult {
     const info = this.catalogInfo(catalogId);
     if (!info) throw Object.assign(new Error("not_found"), { code: "not_found" });
-    const mediaRoot = mediaRootFor(this.getCatalogDb(catalogId), this.dataDir, catalogId, info.rootPath);
+    const catalogDb = this.getCatalogDb(catalogId);
+    const mediaRoot = mediaRootFor(catalogDb, this.dataDir, catalogId, info.rootPath);
+    const decrypt = this.iosDecryptContext(catalogId, opts.profileId, opts.locationId);
     return listChatMessages(chatId, {
       backupRoot: info.rootPath,
       mediaRoot,
       beforeId: opts.beforeId,
+      afterId: opts.afterId,
+      aroundId: opts.aroundId,
+      aroundFileId: opts.aroundFileId,
       limit: opts.limit,
+      catalogDb,
+      decrypt,
     });
   }
 
-  phoneAppChats(catalogId: string, app: "whatsapp" | "telegram") {
+  phoneResolveMessageOrigin(
+    catalogId: string,
+    fileId: string,
+    opts: { profileId?: string; locationId?: string } = {},
+  ): MessageOrigin | null {
+    const info = this.catalogInfo(catalogId);
+    if (!info) throw Object.assign(new Error("not_found"), { code: "not_found" });
+    const catalogDb = this.getCatalogDb(catalogId);
+    const mediaRoot = mediaRootFor(catalogDb, this.dataDir, catalogId, info.rootPath);
+    const decrypt = this.iosDecryptContext(catalogId, opts.profileId, opts.locationId);
+    return resolveMessageOrigin(fileId, {
+      backupRoot: info.rootPath,
+      mediaRoot,
+      catalogDb,
+      decrypt,
+      persist: true,
+    });
+  }
+
+  phoneChatMedia(
+    catalogId: string,
+    chatId: string,
+    opts: { profileId?: string; locationId?: string } = {},
+  ): PhoneChatMediaResult {
+    const info = this.catalogInfo(catalogId);
+    if (!info) throw Object.assign(new Error("not_found"), { code: "not_found" });
+    const catalogDb = this.getCatalogDb(catalogId);
+    const mediaRoot = mediaRootFor(catalogDb, this.dataDir, catalogId, info.rootPath);
+    const decrypt = this.iosDecryptContext(catalogId, opts.profileId, opts.locationId);
+    return listChatMedia(chatId, {
+      backupRoot: info.rootPath,
+      mediaRoot,
+      catalogDb,
+      decrypt,
+    });
+  }
+
+  phoneContactDetail(
+    catalogId: string,
+    contactId: string,
+    opts: { profileId?: string; locationId?: string } = {},
+  ): PhoneContactDetail {
+    const info = this.catalogInfo(catalogId);
+    if (!info) throw Object.assign(new Error("not_found"), { code: "not_found" });
+    const catalogDb = this.getCatalogDb(catalogId);
+    const mediaRoot = mediaRootFor(catalogDb, this.dataDir, catalogId, info.rootPath);
+    const kind = (info.backupKind as BackupKind | null) ?? detectBackupRoot(info.rootPath)?.kind;
+    const decrypt = this.iosDecryptContext(catalogId, opts.profileId, opts.locationId);
+    const detail = getPhoneContact(contactId, {
+      backupRoot: info.rootPath,
+      mediaRoot,
+      kind,
+      catalogDb,
+      decrypt,
+    });
+    if (!detail) throw Object.assign(new Error("contact not found"), { code: "not_found" });
+    return detail;
+  }
+
+  phoneNoteDetail(
+    catalogId: string,
+    noteId: string,
+    opts: { profileId?: string; locationId?: string } = {},
+  ): PhoneNoteDetail {
+    const info = this.catalogInfo(catalogId);
+    if (!info) throw Object.assign(new Error("not_found"), { code: "not_found" });
+    const catalogDb = this.getCatalogDb(catalogId);
+    const mediaRoot = mediaRootFor(catalogDb, this.dataDir, catalogId, info.rootPath);
+    const kind = (info.backupKind as BackupKind | null) ?? detectBackupRoot(info.rootPath)?.kind;
+    const decrypt = this.iosDecryptContext(catalogId, opts.profileId, opts.locationId);
+    const detail = getPhoneNote(noteId, {
+      backupRoot: info.rootPath,
+      mediaRoot,
+      kind,
+      catalogDb,
+      decrypt,
+    });
+    if (!detail) throw Object.assign(new Error("note not found"), { code: "not_found" });
+    return detail;
+  }
+
+  phoneCalendarDetail(
+    catalogId: string,
+    eventId: string,
+    opts: { profileId?: string; locationId?: string } = {},
+  ): PhoneCalendarDetail {
+    const info = this.catalogInfo(catalogId);
+    if (!info) throw Object.assign(new Error("not_found"), { code: "not_found" });
+    const catalogDb = this.getCatalogDb(catalogId);
+    const mediaRoot = mediaRootFor(catalogDb, this.dataDir, catalogId, info.rootPath);
+    const kind = (info.backupKind as BackupKind | null) ?? detectBackupRoot(info.rootPath)?.kind;
+    const decrypt = this.iosDecryptContext(catalogId, opts.profileId, opts.locationId);
+    const detail = getPhoneCalendarEvent(eventId, {
+      backupRoot: info.rootPath,
+      mediaRoot,
+      kind,
+      catalogDb,
+      decrypt,
+    });
+    if (!detail) throw Object.assign(new Error("calendar event not found"), { code: "not_found" });
+    return detail;
+  }
+
+  phoneAppChats(
+    catalogId: string,
+    app: "whatsapp" | "telegram",
+    opts: { profileId?: string; locationId?: string } = {},
+  ) {
     const info = this.catalogInfo(catalogId);
     if (!info) throw Object.assign(new Error("not_found"), { code: "not_found" });
     const mediaRoot = mediaRootFor(this.getCatalogDb(catalogId), this.dataDir, catalogId, info.rootPath);
-    return listAppChats(app, { backupRoot: info.rootPath, mediaRoot });
+    const decrypt = this.iosDecryptContext(catalogId, opts.profileId, opts.locationId);
+    return listAppChats(app, { backupRoot: info.rootPath, mediaRoot, decrypt });
   }
 
   phoneAppFiles(catalogId: string, appId: string, subpath?: string) {
@@ -829,6 +1417,9 @@ export class CatalogService {
               entries: materialized.entries,
               classify: materialized.classify,
             });
+            if (locationKind === "ios" || locationKind === "ios_legacy") {
+              healSkippedIosBackupFiles(db);
+            }
           }
         } else {
           await discoverFolder(db, info.rootPath, DEFAULT_IGNORE_NAMES, hooks);
@@ -850,6 +1441,14 @@ export class CatalogService {
             console.error("[scan] Photos.sqlite fallback failed", e);
           }
         }
+        if (!hooks.shouldCancel()) {
+          try {
+            // Pair still+motion for every folder (origin_path for backups, relative_path otherwise).
+            linkLivePhotos(db);
+          } catch (e) {
+            console.error("[scan] live photo link failed", e);
+          }
+        }
         if (
           !hooks.shouldCancel() &&
           locationKind &&
@@ -857,7 +1456,11 @@ export class CatalogService {
           locationKind !== "icloud_stub"
         ) {
           try {
-            linkMessageAttachments(db, info.rootPath, this.dataDir, catalogId);
+            const decrypt =
+              opts.locationId
+                ? this.iosDecryptContext(catalogId, profileId, opts.locationId)
+                : null;
+            linkMessageAttachments(db, info.rootPath, this.dataDir, catalogId, decrypt);
           } catch (e) {
             console.error("[scan] message link failed", e);
           }
@@ -905,6 +1508,7 @@ export class CatalogService {
     profileId: string,
     filter: QueryFilter,
     restriction: RestrictionLevel,
+    knownRevision?: number,
   ): QueryResult {
     const overlay = this.getOverlayDb(profileId);
     let effective = { ...filter };
@@ -974,6 +1578,15 @@ export class CatalogService {
       merged = cached.items;
       revision = cached.revision;
       mapPoints = cached.mapPoints;
+      if (knownRevision != null && knownRevision === revision) {
+        return {
+          items: [],
+          total: merged.length,
+          revision,
+          unchanged: true,
+          mapPoints: [],
+        };
+      }
     } else {
       merged = [];
       mapPoints = [];
@@ -1175,6 +1788,444 @@ export class CatalogService {
          ON CONFLICT(file_id) DO UPDATE SET flagged = excluded.flagged, method = 'manual'`,
       )
       .run(fileId, flagged ? 1 : 0, flagged ? 1 : 0);
+  }
+
+  /**
+   * Ingest vision caption / scene tags / auto NSFW for one file (profile overlay + shared NSFW).
+   */
+  ingestAnalysis(opts: {
+    catalogId: string;
+    profileId: string;
+    fileId: string;
+    force?: boolean;
+    writeCaption?: boolean;
+    writeTags?: boolean;
+    caption?: string;
+    tags?: Array<{ tag: string; confidence?: number }>;
+    nsfwScore?: number;
+    nsfwReason?: string;
+    nsfwFlagged?: boolean;
+    clearAutoNsfw?: boolean;
+    nsfwThreshold?: number;
+    nsfwMethod?: string;
+  }): { ok: boolean } {
+    const overlay = this.getOverlayDb(opts.profileId);
+    const existing = overlay
+      .prepare(`SELECT file_id FROM overlay WHERE file_id = ?`)
+      .get(opts.fileId);
+    if (!existing) {
+      overlay
+        .prepare(
+          `INSERT INTO overlay(file_id, caption, notes, rating, date_override, gps_lat, gps_lon, gps_cleared, archived, caption_source)
+           VALUES (?, NULL, NULL, NULL, NULL, NULL, NULL, 0, 0, NULL)`,
+        )
+        .run(opts.fileId);
+    }
+
+    if (opts.writeCaption && typeof opts.caption === "string") {
+      const row = overlay
+        .prepare(`SELECT caption, caption_source FROM overlay WHERE file_id = ?`)
+        .get(opts.fileId) as { caption: string | null; caption_source: string | null } | undefined;
+      const canWrite =
+        !!opts.force ||
+        !row?.caption ||
+        row.caption_source === "ai" ||
+        row.caption_source == null;
+      if (canWrite && opts.caption.trim()) {
+        overlay
+          .prepare(`UPDATE overlay SET caption = ?, caption_source = 'ai' WHERE file_id = ?`)
+          .run(opts.caption.trim(), opts.fileId);
+      }
+    }
+
+    if (opts.writeTags && opts.tags) {
+      const dismissed = new Set(
+        (
+          overlay
+            .prepare(
+              `SELECT tag FROM overlay_tag WHERE file_id = ? AND kind = 'dismissed_scene'`,
+            )
+            .all(opts.fileId) as { tag: string }[]
+        ).map((t) => t.tag.toLowerCase()),
+      );
+      const accepted = new Set(
+        (
+          overlay
+            .prepare(
+              `SELECT tag FROM overlay_tag WHERE file_id = ? AND kind IN ('user','accepted_scene')`,
+            )
+            .all(opts.fileId) as { tag: string }[]
+        ).map((t) => t.tag.toLowerCase()),
+      );
+      // Keep existing nsfw/nudity llm tags (ONNX may have written them); clearAutoNsfw removes them.
+      overlay
+        .prepare(
+          `DELETE FROM overlay_tag WHERE file_id = ? AND kind = 'llm' AND tag NOT IN ('nsfw','nudity')`,
+        )
+        .run(opts.fileId);
+      const insert = overlay.prepare(
+        `INSERT OR IGNORE INTO overlay_tag(file_id, tag, kind, confidence) VALUES (?, ?, 'llm', ?)`,
+      );
+      for (const t of opts.tags) {
+        const tag = t.tag.trim().toLowerCase();
+        if (!tag) continue;
+        if (dismissed.has(tag) || accepted.has(tag)) continue;
+        if (isNsfwContentTag(tag)) {
+          overlay
+            .prepare(`DELETE FROM overlay_tag WHERE file_id = ? AND tag = ? AND kind = 'llm'`)
+            .run(opts.fileId, tag);
+        }
+        insert.run(opts.fileId, tag, t.confidence ?? null);
+      }
+    }
+
+    if (opts.nsfwScore !== undefined || opts.nsfwFlagged !== undefined || opts.clearAutoNsfw) {
+      const db = this.getCatalogDb(opts.catalogId);
+      const method = (opts.nsfwMethod?.trim() || "auto").slice(0, 32);
+      const prev = db
+        .prepare(`SELECT flagged, score, method FROM nsfw_cache WHERE file_id = ?`)
+        .get(opts.fileId) as { flagged: number; score: number | null; method: string | null } | undefined;
+      if (prev?.method === "manual") {
+        /* leave manual flags alone */
+      } else if (opts.nsfwFlagged) {
+        db.prepare(
+          `INSERT INTO nsfw_cache(file_id, flagged, score, method) VALUES (?, 1, ?, ?)
+           ON CONFLICT(file_id) DO UPDATE SET flagged = 1, score = excluded.score, method = excluded.method`,
+        ).run(opts.fileId, opts.nsfwScore ?? 1, method);
+        this.writeNsfwContentTags(overlay, opts.fileId, opts.nsfwReason);
+      } else if (opts.clearAutoNsfw) {
+        db.prepare(
+          `INSERT INTO nsfw_cache(file_id, flagged, score, method) VALUES (?, 0, ?, ?)
+           ON CONFLICT(file_id) DO UPDATE SET
+             flagged = CASE WHEN nsfw_cache.method = 'manual' THEN nsfw_cache.flagged ELSE 0 END,
+             score = CASE WHEN nsfw_cache.method = 'manual' THEN nsfw_cache.score ELSE excluded.score END,
+             method = CASE WHEN nsfw_cache.method = 'manual' THEN nsfw_cache.method ELSE excluded.method END`,
+        ).run(opts.fileId, opts.nsfwScore ?? 0, method);
+        this.clearAutoNsfwContentTags(overlay, opts.fileId);
+      }
+    }
+
+    return { ok: true };
+  }
+
+  /** Propose llm content tags on positive detect; skip dismissed / already-accepted. */
+  private writeNsfwContentTags(overlay: CatalogDb, fileId: string, nsfwReason?: string): void {
+    const reason = (nsfwReason || "").trim().toLowerCase();
+    if (reason === "swimwear" || reason === "none") return;
+    const tags: string[] = ["nsfw"];
+    if (reason === "adult-nudity") tags.push("nudity");
+    const dismissed = new Set(
+      (
+        overlay
+          .prepare(`SELECT tag FROM overlay_tag WHERE file_id = ? AND kind = 'dismissed_scene'`)
+          .all(fileId) as { tag: string }[]
+      ).map((t) => t.tag.toLowerCase()),
+    );
+    const accepted = new Set(
+      (
+        overlay
+          .prepare(
+            `SELECT tag FROM overlay_tag WHERE file_id = ? AND kind IN ('user','accepted_scene')`,
+          )
+          .all(fileId) as { tag: string }[]
+      ).map((t) => t.tag.toLowerCase()),
+    );
+    const insert = overlay.prepare(
+      `INSERT OR IGNORE INTO overlay_tag(file_id, tag, kind, confidence) VALUES (?, ?, 'llm', ?)`,
+    );
+    for (const tag of tags) {
+      if (dismissed.has(tag) || accepted.has(tag)) continue;
+      overlay
+        .prepare(`DELETE FROM overlay_tag WHERE file_id = ? AND tag = ? AND kind = 'llm'`)
+        .run(fileId, tag);
+      insert.run(fileId, tag, 1);
+    }
+  }
+
+  private clearAutoNsfwContentTags(overlay: CatalogDb, fileId: string): void {
+    for (const tag of NSFW_CONTENT_TAGS) {
+      overlay
+        .prepare(`DELETE FROM overlay_tag WHERE file_id = ? AND tag = ? AND kind = 'llm'`)
+        .run(fileId, tag);
+    }
+  }
+
+  acceptSceneTag(profileId: string, fileId: string, tag: string): void {
+    const overlay = this.getOverlayDb(profileId);
+    const t = tag.trim().toLowerCase();
+    if (!t) return;
+    overlay.prepare(`DELETE FROM overlay_tag WHERE file_id = ? AND tag = ? AND kind = 'llm'`).run(fileId, t);
+    overlay.prepare(`DELETE FROM overlay_tag WHERE file_id = ? AND tag = ? AND kind = 'dismissed_scene'`).run(fileId, t);
+    overlay
+      .prepare(`INSERT OR IGNORE INTO overlay_tag(file_id, tag, kind, confidence) VALUES (?, ?, 'accepted_scene', NULL)`)
+      .run(fileId, t);
+    if (isNsfwContentTag(t)) {
+      overlay.prepare(`DELETE FROM nsfw_dismissal WHERE file_id = ?`).run(fileId);
+    }
+  }
+
+  private findCatalogIdForFile(fileId: string): string | null {
+    const rows = this.registry
+      .prepare(`SELECT id FROM catalog_registry`)
+      .all() as { id: string }[];
+    for (const row of rows) {
+      const hit = this.getCatalogDb(row.id)
+        .prepare(`SELECT 1 AS x FROM file WHERE id = ?`)
+        .get(fileId);
+      if (hit) return row.id;
+    }
+    return null;
+  }
+
+  dismissSceneTag(profileId: string, fileId: string, tag: string, catalogId?: string): void {
+    const overlay = this.getOverlayDb(profileId);
+    const t = tag.trim().toLowerCase();
+    if (!t) return;
+    overlay.prepare(`DELETE FROM overlay_tag WHERE file_id = ? AND tag = ? AND kind = 'llm'`).run(fileId, t);
+    overlay
+      .prepare(`INSERT OR IGNORE INTO overlay_tag(file_id, tag, kind, confidence) VALUES (?, ?, 'dismissed_scene', NULL)`)
+      .run(fileId, t);
+    if (isNsfwContentTag(t)) {
+      overlay.prepare(`INSERT OR IGNORE INTO nsfw_dismissal(file_id) VALUES (?)`).run(fileId);
+      const cat = catalogId || this.findCatalogIdForFile(fileId);
+      if (cat) {
+        const db = this.getCatalogDb(cat);
+        const prev = db
+          .prepare(`SELECT method FROM nsfw_cache WHERE file_id = ?`)
+          .get(fileId) as { method: string | null } | undefined;
+        if (prev?.method !== "manual") {
+          db.prepare(
+            `INSERT INTO nsfw_cache(file_id, flagged, score, method) VALUES (?, 0, 0, 'auto')
+             ON CONFLICT(file_id) DO UPDATE SET
+               flagged = CASE WHEN nsfw_cache.method = 'manual' THEN nsfw_cache.flagged ELSE 0 END,
+               score = CASE WHEN nsfw_cache.method = 'manual' THEN nsfw_cache.score ELSE 0 END,
+               method = CASE WHEN nsfw_cache.method = 'manual' THEN nsfw_cache.method ELSE 'auto' END`,
+          ).run(fileId);
+        }
+      }
+    }
+  }
+
+  /** Mark file safe: dismiss nsfw/nudity content tags and clear auto flag. */
+  markNsfwSafe(profileId: string, fileId: string, catalogId?: string): void {
+    for (const tag of NSFW_CONTENT_TAGS) {
+      this.dismissSceneTag(profileId, fileId, tag, catalogId);
+    }
+  }
+
+  listSuggestedTags(
+    profileId: string,
+    limit = 200,
+  ): Array<{ fileId: string; tag: string; confidence: number | null }> {
+    const overlay = this.getOverlayDb(profileId);
+    const existingFiles = this.collectExistingFileIds();
+    this.pruneOrphanOverlayFileRows(overlay, existingFiles);
+    const rows = overlay
+      .prepare(
+        `SELECT file_id AS fileId, tag, confidence FROM overlay_tag WHERE kind = 'llm' LIMIT ?`,
+      )
+      .all(Math.max(limit * 4, limit)) as Array<{
+      fileId: string;
+      tag: string;
+      confidence: number | null;
+    }>;
+    return rows.filter((r) => existingFiles.has(r.fileId)).slice(0, limit);
+  }
+
+  private listProfileIds(): string[] {
+    const profileIds = new Set<string>(this.overlays.keys());
+    const profilesDir = path.join(this.dataDir, "profiles");
+    if (fs.existsSync(profilesDir)) {
+      for (const name of fs.readdirSync(profilesDir)) {
+        if (fs.existsSync(path.join(profilesDir, name, "overlay.sqlite"))) profileIds.add(name);
+      }
+    }
+    return [...profileIds];
+  }
+
+  /** Face ids that still exist in at least one mounted catalog. */
+  private collectExistingFaceIds(): Set<string> {
+    const ids = new Set<string>();
+    for (const { db } of this.catalogDbEntries()) {
+      for (const row of db.prepare(`SELECT id FROM face_detection`).all() as Array<{ id: string }>) {
+        ids.add(row.id);
+      }
+    }
+    return ids;
+  }
+
+  /** File ids that still exist in at least one mounted catalog. */
+  private collectExistingFileIds(): Set<string> {
+    const ids = new Set<string>();
+    for (const { db } of this.catalogDbEntries()) {
+      for (const row of db.prepare(`SELECT id FROM file`).all() as Array<{ id: string }>) {
+        ids.add(row.id);
+      }
+    }
+    return ids;
+  }
+
+  /**
+   * Drop overlay face_assignment rows (and person thumbnail pointers) whose
+   * detections no longer exist — e.g. after a catalog purge left orphans.
+   */
+  private pruneOrphanFaceAssignments(overlay: CatalogDb, existing: Set<string>): number {
+    const rows = overlay.prepare(`SELECT face_id FROM face_assignment`).all() as Array<{
+      face_id: string;
+    }>;
+    if (!rows.length) return 0;
+    const del = overlay.prepare(`DELETE FROM face_assignment WHERE face_id = ?`);
+    const clearThumb = overlay.prepare(
+      `UPDATE person SET thumbnail_face_id = NULL WHERE thumbnail_face_id = ?`,
+    );
+    let removed = 0;
+    const tx = overlay.transaction(() => {
+      for (const { face_id } of rows) {
+        if (existing.has(face_id)) continue;
+        del.run(face_id);
+        clearThumb.run(face_id);
+        removed += 1;
+      }
+    });
+    tx();
+    return removed;
+  }
+
+  /**
+   * Drop per-file overlay rows (tags, captions, album items, …) for files that
+   * no longer exist in any catalog — e.g. after purging all locations.
+   */
+  private pruneOrphanOverlayFileRows(overlay: CatalogDb, existingFiles: Set<string>): number {
+    const fileIdSets: string[][] = [
+      (overlay.prepare(`SELECT DISTINCT file_id AS id FROM overlay_tag`).all() as Array<{ id: string }>).map(
+        (r) => r.id,
+      ),
+      (overlay.prepare(`SELECT file_id AS id FROM overlay`).all() as Array<{ id: string }>).map((r) => r.id),
+      (overlay.prepare(`SELECT file_id AS id FROM nsfw_dismissal`).all() as Array<{ id: string }>).map(
+        (r) => r.id,
+      ),
+      (overlay.prepare(`SELECT file_id AS id FROM edit_project`).all() as Array<{ id: string }>).map(
+        (r) => r.id,
+      ),
+      (
+        overlay.prepare(`SELECT DISTINCT file_id AS id FROM person_file_tag`).all() as Array<{ id: string }>
+      ).map((r) => r.id),
+      (overlay.prepare(`SELECT DISTINCT file_id AS id FROM album_item`).all() as Array<{ id: string }>).map(
+        (r) => r.id,
+      ),
+    ];
+    const candidates = new Set<string>();
+    for (const list of fileIdSets) for (const id of list) candidates.add(id);
+    if (!candidates.size) return 0;
+
+    const delTag = overlay.prepare(`DELETE FROM overlay_tag WHERE file_id = ?`);
+    const delOverlay = overlay.prepare(`DELETE FROM overlay WHERE file_id = ?`);
+    const delNsfw = overlay.prepare(`DELETE FROM nsfw_dismissal WHERE file_id = ?`);
+    const delEdit = overlay.prepare(`DELETE FROM edit_project WHERE file_id = ?`);
+    const delPersonTag = overlay.prepare(`DELETE FROM person_file_tag WHERE file_id = ?`);
+    const delAlbumItem = overlay.prepare(`DELETE FROM album_item WHERE file_id = ?`);
+    const clearAlbumCover = overlay.prepare(
+      `UPDATE album SET cover_file_id = NULL WHERE cover_file_id = ?`,
+    );
+    const clearSmartCover = overlay.prepare(
+      `UPDATE smart_album SET cover_file_id = NULL WHERE cover_file_id = ?`,
+    );
+
+    let removed = 0;
+    const tx = overlay.transaction(() => {
+      for (const fileId of candidates) {
+        if (existingFiles.has(fileId)) continue;
+        delTag.run(fileId);
+        delOverlay.run(fileId);
+        delNsfw.run(fileId);
+        delEdit.run(fileId);
+        delPersonTag.run(fileId);
+        delAlbumItem.run(fileId);
+        clearAlbumCover.run(fileId);
+        clearSmartCover.run(fileId);
+        removed += 1;
+      }
+    });
+    tx();
+    return removed;
+  }
+
+  /** Remove overlay rows tied to a catalog that is about to be deleted. */
+  private removeOverlayRowsForCatalog(catalogId: string): void {
+    let catalog: CatalogDb;
+    try {
+      catalog = this.getCatalogDb(catalogId);
+    } catch {
+      return;
+    }
+    const faceIds = (
+      catalog.prepare(`SELECT id FROM face_detection`).all() as Array<{ id: string }>
+    ).map((r) => r.id);
+    const fileIds = (catalog.prepare(`SELECT id FROM file`).all() as Array<{ id: string }>).map(
+      (r) => r.id,
+    );
+    if (!faceIds.length && !fileIds.length) return;
+
+    for (const profileId of this.listProfileIds()) {
+      const overlay = this.getOverlayDb(profileId);
+      const delFace = overlay.prepare(`DELETE FROM face_assignment WHERE face_id = ?`);
+      const clearThumb = overlay.prepare(
+        `UPDATE person SET thumbnail_face_id = NULL WHERE thumbnail_face_id = ?`,
+      );
+      const delTag = overlay.prepare(`DELETE FROM overlay_tag WHERE file_id = ?`);
+      const delOverlay = overlay.prepare(`DELETE FROM overlay WHERE file_id = ?`);
+      const delNsfw = overlay.prepare(`DELETE FROM nsfw_dismissal WHERE file_id = ?`);
+      const delEdit = overlay.prepare(`DELETE FROM edit_project WHERE file_id = ?`);
+      const delPersonTag = overlay.prepare(`DELETE FROM person_file_tag WHERE file_id = ?`);
+      const delAlbumItem = overlay.prepare(
+        `DELETE FROM album_item WHERE catalog_id = ? OR file_id = ?`,
+      );
+      const clearAlbumCover = overlay.prepare(
+        `UPDATE album SET cover_file_id = NULL WHERE cover_file_id = ?`,
+      );
+      const clearSmartCover = overlay.prepare(
+        `UPDATE smart_album SET cover_file_id = NULL WHERE cover_file_id = ?`,
+      );
+      const tx = overlay.transaction(() => {
+        for (const faceId of faceIds) {
+          delFace.run(faceId);
+          clearThumb.run(faceId);
+        }
+        for (const fileId of fileIds) {
+          delTag.run(fileId);
+          delOverlay.run(fileId);
+          delNsfw.run(fileId);
+          delEdit.run(fileId);
+          delPersonTag.run(fileId);
+          delAlbumItem.run(catalogId, fileId);
+          clearAlbumCover.run(fileId);
+          clearSmartCover.run(fileId);
+        }
+      });
+      tx();
+    }
+  }
+
+  reviewBadgeCounts(profileId: string): {
+    faces: number;
+    tags: number;
+  } {
+    const overlay = this.getOverlayDb(profileId);
+    const existingFaces = this.collectExistingFaceIds();
+    const existingFiles = this.collectExistingFileIds();
+    this.pruneOrphanFaceAssignments(overlay, existingFaces);
+    this.pruneOrphanOverlayFileRows(overlay, existingFiles);
+    const pending = overlay
+      .prepare(
+        `SELECT face_id FROM face_assignment WHERE status IN ('unassigned','suggested','uncertain')`,
+      )
+      .all() as Array<{ face_id: string }>;
+    const faces = pending.reduce((n, row) => n + (existingFaces.has(row.face_id) ? 1 : 0), 0);
+    const tagRows = overlay
+      .prepare(`SELECT DISTINCT file_id AS fileId FROM overlay_tag WHERE kind = 'llm'`)
+      .all() as Array<{ fileId: string }>;
+    const tags = tagRows.reduce((n, row) => n + (existingFiles.has(row.fileId) ? 1 : 0), 0);
+    return { faces, tags };
   }
 
   // —— Trash ——
@@ -1393,6 +2444,7 @@ export class CatalogService {
     catalogId: string,
     fileId: string,
     mode: ExportMode,
+    opts: { format?: "jpeg" | "png" | "webp"; quality?: number } = {},
   ): Promise<{ path: string; mode: ExportMode }> {
     const info = this.catalogInfo(catalogId);
     if (!info || info.offline) throw Object.assign(new Error("offline"), { code: "invalid" });
@@ -1409,6 +2461,8 @@ export class CatalogService {
       rootPath: info.rootPath,
       relativePath: row.relative_path,
       isRaw: !!row.is_raw,
+      format: opts.format,
+      quality: opts.quality,
     });
   }
 
@@ -1559,6 +2613,19 @@ export class CatalogService {
     });
   }
 
+  mergeBackupExport(catalogIds: string[], outDir: string) {
+    const sources = catalogIds.map((catalogId) => {
+      const info = this.catalogInfo(catalogId);
+      if (!info) throw Object.assign(new Error(`catalog not found: ${catalogId}`), { code: "not_found" });
+      return {
+        catalogDb: this.getCatalogDb(catalogId),
+        rootPath: info.rootPath,
+        label: info.rootPath,
+      };
+    });
+    return mergeBackupExportPackages(sources, outDir);
+  }
+
   listTasks(): TaskProgress[] {
     const active =
       this.active != null
@@ -1700,34 +2767,113 @@ export class CatalogService {
   listReviewFaces(
     profileId: string,
     filter = "unassigned",
-  ): Array<{ id: string; fileId: string; status: string; personId: string | null }> {
+  ): Array<{
+    id: string;
+    fileId: string;
+    catalogId: string;
+    status: string;
+    personId: string | null;
+    personName: string | null;
+    x: number;
+    y: number;
+    w: number;
+    h: number;
+    score: number | null;
+    source: "onnx" | "stub";
+  }> {
     const overlay = this.getOverlayDb(profileId);
+    const personNames = new Map<string, string>();
+    for (const row of overlay.prepare(`SELECT id, name FROM person`).all() as Array<{ id: string; name: string }>) {
+      personNames.set(row.id, row.name);
+    }
     const catalogs = this.registry
       .prepare(`SELECT id FROM catalog_registry`)
       .all() as { id: string }[];
-    const out: Array<{ id: string; fileId: string; status: string; personId: string | null }> = [];
+    const out: Array<{
+      id: string;
+      fileId: string;
+      catalogId: string;
+      status: string;
+      personId: string | null;
+      personName: string | null;
+      x: number;
+      y: number;
+      w: number;
+      h: number;
+      score: number | null;
+      source: "onnx" | "stub";
+    }> = [];
     for (const { id: catalogId } of catalogs) {
       const faces = this.getCatalogDb(catalogId)
-        .prepare(`SELECT id, file_id FROM face_detection ORDER BY created_at DESC LIMIT 500`)
-        .all() as { id: string; file_id: string }[];
+        .prepare(
+          // Only the embedding byte-length is needed to flag onnx vs stub —
+          // avoid materializing the full BLOBs for up to 500 faces per catalog.
+          `SELECT id, file_id, x, y, w, h, length(embedding) AS emb_len FROM face_detection ORDER BY created_at DESC LIMIT 500`,
+        )
+        .all() as Array<{
+        id: string;
+        file_id: string;
+        x: number;
+        y: number;
+        w: number;
+        h: number;
+        emb_len: number | null;
+      }>;
       for (const f of faces) {
         const assignment = overlay
-          .prepare(`SELECT person_id, status FROM face_assignment WHERE face_id = ?`)
-          .get(f.id) as { person_id: string | null; status: string } | undefined;
+          .prepare(`SELECT person_id, status, score FROM face_assignment WHERE face_id = ?`)
+          .get(f.id) as { person_id: string | null; status: string; score: number | null } | undefined;
         const status = assignment?.status ?? "unassigned";
-        if (filter === "unassigned" && status !== "unassigned") continue;
-        if (filter === "assigned" && status !== "assigned") continue;
-        if (filter === "suggested" && status !== "suggested") continue;
-        if (filter === "uncertain" && status !== "uncertain") continue;
+        if (filter !== "all") {
+          if (filter === "unassigned" && status !== "unassigned") continue;
+          if (filter === "assigned" && status !== "assigned") continue;
+          if (filter === "suggested" && status !== "suggested") continue;
+          if (filter === "uncertain" && status !== "uncertain") continue;
+          if (filter === "reviewed" && status !== "reviewed") continue;
+        }
+        const personId = assignment?.person_id ?? null;
         out.push({
           id: f.id,
           fileId: f.file_id,
+          catalogId,
           status,
-          personId: assignment?.person_id ?? null,
+          personId,
+          personName: personId ? personNames.get(personId) ?? null : null,
+          x: f.x,
+          y: f.y,
+          w: f.w,
+          h: f.h,
+          score: assignment?.score ?? null,
+          source: f.emb_len != null && f.emb_len > 0 ? "onnx" : "stub",
         });
       }
     }
     return out.slice(0, 200);
+  }
+
+  listPhotoIdsForScan(
+    catalogId: string,
+    opts: { force?: boolean; alreadyEmbeddedFileIds?: string[] } = {},
+  ): string[] {
+    const db = this.getCatalogDb(catalogId);
+    const rows = db
+      .prepare(
+        `SELECT id FROM file WHERE missing = 0 AND kind = 'photo' ORDER BY relative_path`,
+      )
+      .all() as Array<{ id: string }>;
+    if (opts.force) return rows.map((r) => r.id);
+
+    const withOnnx = new Set(
+      (
+        db
+          .prepare(
+            `SELECT DISTINCT file_id AS id FROM face_detection WHERE embedding IS NOT NULL AND length(embedding) > 0`,
+          )
+          .all() as Array<{ id: string }>
+      ).map((r) => r.id),
+    );
+    for (const id of opts.alreadyEmbeddedFileIds ?? []) withOnnx.add(id);
+    return rows.map((r) => r.id).filter((id) => !withOnnx.has(id));
   }
 
   assignFacePerson(profileId: string, faceId: string, personId: string): void {
@@ -1740,6 +2886,203 @@ export class CatalogService {
   rejectFacePerson(profileId: string, faceId: string, personId: string): void {
     const overlay = this.getOverlayDb(profileId);
     rejectFacePersonInOverlay(overlay, faceId, personId);
+  }
+
+  unassignFacePerson(profileId: string, faceId: string): void {
+    unassignFacePersonInOverlay(this.getOverlayDb(profileId), faceId);
+  }
+
+  markFaceReviewed(profileId: string, faceId: string): void {
+    markFaceReviewedInOverlay(this.getOverlayDb(profileId), faceId);
+  }
+
+  includeFaceBack(profileId: string, faceId: string): void {
+    includeFaceBackInOverlay(this.getOverlayDb(profileId), faceId);
+  }
+
+  /**
+   * Rank known people against a face embedding for the assign dialog.
+   */
+  faceMatchSuggestions(
+    profileId: string,
+    faceId: string,
+    opts: { preset?: keyof typeof LIKENESS_PRESETS } = {},
+  ): PersonMatchCandidate[] {
+    const overlay = this.getOverlayDb(profileId);
+    let embedding: Float32Array | null = null;
+    for (const { db } of this.catalogDbEntries()) {
+      const row = db
+        .prepare(`SELECT embedding FROM face_detection WHERE id = ?`)
+        .get(faceId) as { embedding: Buffer | null } | undefined;
+      if (!row) continue;
+      embedding = bufferToEmbedding(row.embedding);
+      break;
+    }
+    if (!embedding) return [];
+
+    const assignment = overlay
+      .prepare(`SELECT excluded_person_ids FROM face_assignment WHERE face_id = ?`)
+      .get(faceId) as { excluded_person_ids: string | null } | undefined;
+    const excludedPersonIds = parseExcludedPersonIds(assignment?.excluded_person_ids);
+
+    const people = overlay.prepare(`SELECT id, name FROM person`).all() as Array<{
+      id: string;
+      name: string;
+    }>;
+    const seeds = this.loadPersonSeedEmbeddings(overlay);
+    const assignedByPerson = new Map<string, Float32Array[]>();
+    for (const { db } of this.catalogDbEntries()) {
+      const rows = db
+        .prepare(`SELECT id, embedding FROM face_detection WHERE embedding IS NOT NULL`)
+        .all() as Array<{ id: string; embedding: Buffer }>;
+      for (const row of rows) {
+        const a = overlay
+          .prepare(`SELECT person_id, status FROM face_assignment WHERE face_id = ?`)
+          .get(row.id) as { person_id: string | null; status: string } | undefined;
+        if (!a || a.status !== "assigned" || !a.person_id) continue;
+        const emb = bufferToEmbedding(row.embedding);
+        if (!emb) continue;
+        const list = assignedByPerson.get(a.person_id) ?? [];
+        list.push(emb);
+        assignedByPerson.set(a.person_id, list);
+      }
+    }
+
+    const profiles: Array<{ id: string; name: string; exemplars: Float32Array[] }> = [];
+    for (const person of people) {
+      const exemplars = [...(assignedByPerson.get(person.id) ?? [])];
+      const seed = seeds.get(person.id);
+      if (seed && seed.length > 0) exemplars.push(seed);
+      if (!exemplars.length) continue;
+      profiles.push({ id: person.id, name: person.name, exemplars });
+    }
+
+    const thresholds = LIKENESS_PRESETS[opts.preset ?? "balanced"];
+    return rankFaceMatches(embedding, profiles, thresholds, { excludedPersonIds });
+  }
+
+  /**
+   * Faces similar to a person (avatar seed + assigned centroid): unmatched and mismatched pools.
+   */
+  listSimilarFacesForPerson(
+    profileId: string,
+    personId: string,
+    opts: { limit?: number; preset?: keyof typeof LIKENESS_PRESETS } = {},
+  ): Array<{
+    faceId: string;
+    fileId: string;
+    score: number;
+    bucket: "unmatched" | "mismatched";
+    status: string;
+    personId: string | null;
+    personName: string | null;
+  }> {
+    const overlay = this.getOverlayDb(profileId);
+    const person = overlay.prepare(`SELECT id, name FROM person WHERE id = ?`).get(personId) as
+      | { id: string; name: string }
+      | undefined;
+    if (!person) {
+      throw Object.assign(new Error("Person not found"), { code: "not_found" });
+    }
+
+    const assigned: Float32Array[] = [];
+    for (const { db } of this.catalogDbEntries()) {
+      const rows = db
+        .prepare(`SELECT id, embedding FROM face_detection WHERE embedding IS NOT NULL`)
+        .all() as Array<{ id: string; embedding: Buffer }>;
+      for (const row of rows) {
+        const a = overlay
+          .prepare(`SELECT person_id, status FROM face_assignment WHERE face_id = ?`)
+          .get(row.id) as { person_id: string | null; status: string } | undefined;
+        if (!a || a.status !== "assigned" || a.person_id !== personId) continue;
+        const emb = bufferToEmbedding(row.embedding);
+        if (emb) assigned.push(emb);
+      }
+    }
+    const centroid = personCentroid(assigned, this.readPersonAvatarSeed(overlay, personId));
+    if (!centroid) return [];
+
+    const thresholds = LIKENESS_PRESETS[opts.preset ?? "balanced"];
+    const minScore = minReviewSuggestScore(thresholds);
+    const limit = Math.max(1, Math.min(200, opts.limit ?? 50));
+
+    const nameById = new Map(
+      (
+        overlay.prepare(`SELECT id, name FROM person`).all() as Array<{ id: string; name: string }>
+      ).map((p) => [p.id, p.name]),
+    );
+
+    const hits: Array<{
+      faceId: string;
+      fileId: string;
+      score: number;
+      bucket: "unmatched" | "mismatched";
+      status: string;
+      personId: string | null;
+      personName: string | null;
+    }> = [];
+
+    for (const { db } of this.catalogDbEntries()) {
+      const rows = db
+        .prepare(
+          `SELECT id, file_id, embedding FROM face_detection WHERE embedding IS NOT NULL`,
+        )
+        .all() as Array<{ id: string; file_id: string; embedding: Buffer }>;
+      for (const row of rows) {
+        const a = overlay
+          .prepare(`SELECT person_id, status, excluded_person_ids FROM face_assignment WHERE face_id = ?`)
+          .get(row.id) as
+          | { person_id: string | null; status: string; excluded_person_ids: string | null }
+          | undefined;
+        const status = a?.status ?? "unassigned";
+        const assignedPersonId = a?.person_id ?? null;
+        if (status === "assigned" && assignedPersonId === personId) continue;
+        if (status === "reviewed") continue;
+        const excluded = parseExcludedPersonIds(a?.excluded_person_ids);
+        if (excluded.includes(personId)) continue;
+
+        const emb = bufferToEmbedding(row.embedding);
+        if (!emb) continue;
+        const score = cosineSimilarity(emb, centroid);
+        if (score < minScore) continue;
+
+        let bucket: "unmatched" | "mismatched" | null = null;
+        if (status === "assigned" && assignedPersonId && assignedPersonId !== personId) {
+          bucket = "mismatched";
+        } else if (
+          status === "unassigned" ||
+          status === "suggested" ||
+          status === "uncertain"
+        ) {
+          bucket = "unmatched";
+        }
+        if (!bucket) continue;
+
+        hits.push({
+          faceId: row.id,
+          fileId: row.file_id,
+          score,
+          bucket,
+          status,
+          personId: assignedPersonId,
+          personName: assignedPersonId ? nameById.get(assignedPersonId) ?? null : null,
+        });
+      }
+    }
+
+    hits.sort((a, b) => b.score - a.score);
+    return hits.slice(0, limit);
+  }
+
+  /** Durable avatar bytes if present. */
+  personAvatarJpeg(profileId: string, personId: string): Buffer | null {
+    const p = personAvatarPath(this.dataDir, profileId, personId);
+    if (!fs.existsSync(p)) return null;
+    try {
+      return fs.readFileSync(p);
+    } catch {
+      return null;
+    }
   }
 
   /**
@@ -1761,14 +3104,38 @@ export class CatalogService {
       w: number;
       h: number;
       embedding?: Buffer | null;
+      embeddingBase64?: string | null;
       tier?: string;
+      source?: string;
+      origin?: string;
     }>,
+    opts: { force?: boolean } = {},
   ): number {
     const db = this.getCatalogDb(catalogId);
     const overlay = this.getOverlayDb(profileId);
+    const fileIds = [...new Set(faces.map((f) => f.fileId))];
+
+    for (const fileId of fileIds) {
+      const existing = db
+        .prepare(`SELECT id, origin FROM face_detection WHERE file_id = ?`)
+        .all(fileId) as Array<{ id: string; origin: string | null }>;
+      for (const row of existing) {
+        if (row.origin === "manual") continue;
+        const assignment = overlay
+          .prepare(`SELECT status FROM face_assignment WHERE face_id = ?`)
+          .get(row.id) as { status: string } | undefined;
+        if (assignment?.status === "assigned") continue;
+        // Replace non-assigned, non-manual detections when re-scanning this file
+        if (opts.force || faces.some((f) => f.fileId === fileId)) {
+          db.prepare(`DELETE FROM face_detection WHERE id = ?`).run(row.id);
+          overlay.prepare(`DELETE FROM face_assignment WHERE face_id = ?`).run(row.id);
+        }
+      }
+    }
+
     const insert = db.prepare(
-      `INSERT OR REPLACE INTO face_detection(id, file_id, x, y, w, h, embedding, tier, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT OR REPLACE INTO face_detection(id, file_id, x, y, w, h, embedding, tier, created_at, origin)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     const assign = overlay.prepare(
       `INSERT OR IGNORE INTO face_assignment(face_id, person_id, status, score, excluded_person_ids)
@@ -1777,6 +3144,16 @@ export class CatalogService {
     let n = 0;
     for (const face of faces) {
       const id = face.id || newId();
+      let embedding: Buffer | null = face.embedding ?? null;
+      if (!embedding && face.embeddingBase64) {
+        const vec = base64ToEmbedding(face.embeddingBase64);
+        embedding = vec ? Buffer.from(vec.buffer, vec.byteOffset, vec.byteLength) : null;
+      }
+      // Stub / missing models: store box with NULL embedding
+      if (face.source === "stub") embedding = null;
+      const origin =
+        face.origin ??
+        (face.source === "manual" ? "manual" : face.source === "stub" ? "stub" : "onnx");
       insert.run(
         id,
         face.fileId,
@@ -1784,14 +3161,278 @@ export class CatalogService {
         face.y,
         face.w,
         face.h,
-        face.embedding ?? null,
+        embedding,
         face.tier ?? "essential",
         Date.now(),
+        origin,
       );
       assign.run(id);
       n += 1;
     }
     return n;
+  }
+
+  createManualFace(
+    catalogId: string,
+    profileId: string,
+    face: {
+      fileId: string;
+      x: number;
+      y: number;
+      w: number;
+      h: number;
+      personId?: string | null;
+      embeddingBase64?: string | null;
+    },
+  ): { id: string } {
+    const id = newId();
+    this.ingestFaceDetections(
+      catalogId,
+      profileId,
+      [
+        {
+          id,
+          fileId: face.fileId,
+          x: face.x,
+          y: face.y,
+          w: face.w,
+          h: face.h,
+          embeddingBase64: face.embeddingBase64,
+          source: "manual",
+          origin: "manual",
+          tier: "essential",
+        },
+      ],
+      { force: false },
+    );
+    if (face.personId) {
+      this.assignFacePerson(profileId, id, face.personId);
+    }
+    return { id };
+  }
+
+  deleteManualFace(catalogId: string, profileId: string, faceId: string): void {
+    const db = this.getCatalogDb(catalogId);
+    const row = db
+      .prepare(`SELECT origin FROM face_detection WHERE id = ?`)
+      .get(faceId) as { origin: string | null } | undefined;
+    if (!row) throw Object.assign(new Error("Face not found"), { code: "not_found" });
+    if (row.origin !== "manual") {
+      throw Object.assign(new Error("Only manual faces can be deleted this way"), { code: "invalid" });
+    }
+    db.prepare(`DELETE FROM face_detection WHERE id = ?`).run(faceId);
+    const overlay = this.getOverlayDb(profileId);
+    overlay.prepare(`DELETE FROM face_assignment WHERE face_id = ?`).run(faceId);
+    overlay
+      .prepare(`UPDATE person SET thumbnail_face_id = NULL WHERE thumbnail_face_id = ?`)
+      .run(faceId);
+  }
+
+  updateFaceEmbedding(
+    catalogId: string,
+    faceId: string,
+    embeddingBase64: string,
+  ): void {
+    const vec = base64ToEmbedding(embeddingBase64);
+    if (!vec) throw Object.assign(new Error("Invalid embedding"), { code: "invalid" });
+    const buf = Buffer.from(vec.buffer, vec.byteOffset, vec.byteLength);
+    this.getCatalogDb(catalogId)
+      .prepare(`UPDATE face_detection SET embedding = ? WHERE id = ?`)
+      .run(buf, faceId);
+  }
+
+  /**
+   * Cluster face embeddings for a profile across all catalogs (or one catalog).
+   * Preview mode returns counts without writing.
+   */
+  clusterFaces(
+    profileId: string,
+    opts: {
+      catalogId?: string;
+      preset?: keyof typeof LIKENESS_PRESETS | "custom";
+      thresholds?: LikenessThresholds;
+      previewOnly?: boolean;
+      autoAssign?: boolean;
+    } = {},
+  ): {
+    suggested: number;
+    created: number;
+    uncertain: number;
+    assigned: number;
+    wouldAssign: number;
+    wouldCreate: number;
+  } {
+    const overlay = this.getOverlayDb(profileId);
+    const thresholds =
+      opts.thresholds ??
+      LIKENESS_PRESETS[opts.preset === "custom" || !opts.preset ? "balanced" : opts.preset];
+    const catalogs = opts.catalogId
+      ? [{ id: opts.catalogId }]
+      : (this.registry.prepare(`SELECT id FROM catalog_registry`).all() as { id: string }[]);
+
+    const people = overlay.prepare(`SELECT id, name FROM person`).all() as Array<{
+      id: string;
+      name: string;
+    }>;
+    const seedEmbeddings = this.loadPersonSeedEmbeddings(overlay);
+    const dateOverrides = new Map<string, number>();
+    for (const row of overlay
+      .prepare(`SELECT file_id, date_override FROM overlay WHERE date_override IS NOT NULL`)
+      .all() as Array<{ file_id: string; date_override: number }>) {
+      dateOverrides.set(row.file_id, row.date_override);
+    }
+    const faceInputs: Array<{
+      id: string;
+      embedding: Float32Array;
+      status: string;
+      personId: string | null;
+      excludedPersonIds: string[];
+      sortMs: number;
+    }> = [];
+
+    for (const { id: catalogId } of catalogs) {
+      const rows = this.getCatalogDb(catalogId)
+        .prepare(
+          `SELECT d.id, d.embedding, d.file_id, f.capture_time, f.mtime
+           FROM face_detection d
+           JOIN file f ON f.id = d.file_id
+           WHERE d.embedding IS NOT NULL`,
+        )
+        .all() as Array<{
+        id: string;
+        embedding: Buffer;
+        file_id: string;
+        capture_time: number | null;
+        mtime: number;
+      }>;
+      for (const row of rows) {
+        const emb = bufferToEmbedding(row.embedding);
+        if (!emb) continue;
+        const assignment = overlay
+          .prepare(`SELECT person_id, status, excluded_person_ids FROM face_assignment WHERE face_id = ?`)
+          .get(row.id) as
+          | { person_id: string | null; status: string; excluded_person_ids: string | null }
+          | undefined;
+        const sortMs =
+          dateOverrides.get(row.file_id) ?? row.capture_time ?? row.mtime;
+        faceInputs.push({
+          id: row.id,
+          embedding: emb,
+          status: assignment?.status ?? "unassigned",
+          personId: assignment?.person_id ?? null,
+          excludedPersonIds: parseExcludedPersonIds(assignment?.excluded_person_ids),
+          sortMs,
+        });
+      }
+    }
+
+    const plan = planFaceClusters(faceInputs, thresholds, people, {
+      autoAssign: !!opts.autoAssign,
+      seedEmbeddings,
+    });
+
+    if (opts.previewOnly) {
+      return {
+        suggested: plan.suggestions.filter((s) => s.status === "suggested").length,
+        created: 0,
+        uncertain: plan.uncertain,
+        assigned: 0,
+        wouldAssign: plan.wouldAssign,
+        wouldCreate: plan.wouldCreate,
+      };
+    }
+
+    // Clear previous suggested/uncertain (not assigned or reviewed)
+    overlay
+      .prepare(
+        `UPDATE face_assignment
+         SET person_id = NULL, status = 'unassigned', score = NULL
+         WHERE status IN ('suggested', 'uncertain')`,
+      )
+      .run();
+
+    let suggested = 0;
+    let uncertain = 0;
+    for (const s of plan.suggestions) {
+      overlay
+        .prepare(
+          `INSERT INTO face_assignment(face_id, person_id, status, score, excluded_person_ids)
+           VALUES (?, ?, ?, ?, '[]')
+           ON CONFLICT(face_id) DO UPDATE SET
+             person_id = excluded.person_id,
+             status = excluded.status,
+             score = excluded.score
+           WHERE face_assignment.status != 'assigned'`,
+        )
+        .run(s.faceId, s.personId, s.status, s.score);
+      if (s.status === "suggested") suggested += 1;
+      else uncertain += 1;
+    }
+
+    const names = planUnnamedNames(
+      plan.newPeople.length,
+      people.map((p) => p.name),
+    );
+    let created = 0;
+    for (let i = 0; i < plan.newPeople.length; i++) {
+      const group = plan.newPeople[i]!;
+      const personId = newId();
+      const name = names[i]!;
+      overlay
+        .prepare(
+          `INSERT INTO person(id, name, thumbnail_face_id, created_at) VALUES (?, ?, ?, ?)`,
+        )
+        .run(personId, name, group.thumbnailFaceId, Date.now());
+      created += 1;
+      // Durable avatar seed from the cluster thumbnail face (best-effort).
+      void this.snapshotPersonAvatar(profileId, personId, group.thumbnailFaceId).catch(() => undefined);
+      for (const faceId of group.faceIds) {
+        const score = group.scores[faceId] ?? null;
+        overlay
+          .prepare(
+            `INSERT INTO face_assignment(face_id, person_id, status, score, excluded_person_ids)
+             VALUES (?, ?, 'suggested', ?, '[]')
+             ON CONFLICT(face_id) DO UPDATE SET
+               person_id = excluded.person_id,
+               status = 'suggested',
+               score = excluded.score
+             WHERE face_assignment.status != 'assigned'`,
+          )
+          .run(faceId, personId, score);
+        suggested += 1;
+      }
+    }
+
+    let assigned = 0;
+    if (opts.autoAssign) {
+      const candidates = overlay
+        .prepare(
+          `SELECT face_id, person_id, score, excluded_person_ids FROM face_assignment
+           WHERE status = 'suggested' AND person_id IS NOT NULL AND score IS NOT NULL AND score >= ?`,
+        )
+        .all(thresholds.match) as Array<{
+        face_id: string;
+        person_id: string;
+        score: number;
+        excluded_person_ids: string | null;
+      }>;
+      for (const row of candidates) {
+        if (parseExcludedPersonIds(row.excluded_person_ids).includes(row.person_id)) continue;
+        overlay
+          .prepare(`UPDATE face_assignment SET status = 'assigned', score = ? WHERE face_id = ? AND status = 'suggested'`)
+          .run(row.score, row.face_id);
+        assigned += 1;
+      }
+    }
+
+    return {
+      suggested,
+      created,
+      uncertain,
+      assigned,
+      wouldAssign: plan.wouldAssign,
+      wouldCreate: plan.wouldCreate,
+    };
   }
 
   startGeocodeJob(
@@ -2138,16 +3779,18 @@ export class CatalogService {
     );
   }
 
-  resolveMediaPath(
+  async resolveMediaPath(
     catalogId: string,
     fileId: string,
     variant: "original" | "thumb" | "preview" | "edited",
-  ): { path: string; contentType: string; videoCodec?: string | null } | null {
+  ): Promise<{ path: string; contentType: string; videoCodec?: string | null } | null> {
     const info = this.catalogInfo(catalogId);
     if (!info || info.offline) return null;
-    const row = this.getCatalogDb(catalogId)
+    const db = this.getCatalogDb(catalogId);
+    const row = db
       .prepare(
-        `SELECT relative_path, name, kind, has_thumb, video_codec FROM file WHERE id = ? AND missing = 0`,
+        `SELECT relative_path, name, kind, has_thumb, is_raw, extension, video_codec
+         FROM file WHERE id = ? AND missing = 0`,
       )
       .get(fileId) as
       | {
@@ -2155,6 +3798,8 @@ export class CatalogService {
           name: string;
           kind: string;
           has_thumb: number;
+          is_raw: number;
+          extension: string;
           video_codec: string | null;
         }
       | undefined;
@@ -2162,17 +3807,50 @@ export class CatalogService {
     if (variant === "thumb" || variant === "preview") {
       const thumb = path.join(cacheDir(this.dataDir, catalogId), `${fileId}.jpg`);
       if (fs.existsSync(thumb)) return { path: thumb, contentType: "image/jpeg" };
-      if (variant === "thumb") return null;
-    }
-    if (needsImageProxy(row.name) && (variant === "original" || variant === "preview")) {
-      const heicJpeg = path.join(this.dataDir, "caches", catalogId, "heic", `${fileId}.jpg`);
-      if (fs.existsSync(heicJpeg)) return { path: heicJpeg, contentType: "image/jpeg" };
-      const thumb = path.join(cacheDir(this.dataDir, catalogId), `${fileId}.jpg`);
-      if (fs.existsSync(thumb)) return { path: thumb, contentType: "image/jpeg" };
+      if (variant === "thumb") {
+        if (row.kind === "photo" && !row.is_raw) {
+          const mediaRoot = this.mediaRootForCatalog(catalogId) ?? info.rootPath;
+          const abs = path.join(mediaRoot, row.relative_path);
+          if (fs.existsSync(abs)) {
+            try {
+              await writePhotoThumbnail(abs, row.extension || path.extname(row.name), thumb);
+              db.prepare(`UPDATE file SET has_thumb = 1, thumb_failed = 0 WHERE id = ?`).run(fileId);
+              db.prepare(`INSERT INTO change_log(file_id, hint) VALUES (?, 'metadata')`).run(fileId);
+              return { path: thumb, contentType: "image/jpeg" };
+            } catch (e) {
+              db.prepare(`UPDATE file SET thumb_failed = 1 WHERE id = ?`).run(fileId);
+              console.error(`[media] on-demand thumb failed ${abs}:`, e);
+            }
+          } else {
+            db.prepare(`UPDATE file SET missing = 1 WHERE id = ?`).run(fileId);
+            db.prepare(`INSERT INTO change_log(file_id, hint) VALUES (?, 'missing')`).run(fileId);
+          }
+        }
+        return null;
+      }
     }
     const mediaRoot = this.mediaRootForCatalog(catalogId) ?? info.rootPath;
     const abs = path.join(mediaRoot, row.relative_path);
-    if (!fs.existsSync(abs)) return null;
+    if (!fs.existsSync(abs)) {
+      db.prepare(`UPDATE file SET missing = 1 WHERE id = ?`).run(fileId);
+      db.prepare(`INSERT INTO change_log(file_id, hint) VALUES (?, 'missing')`).run(fileId);
+      return null;
+    }
+    if (needsImageProxy(row.name) && (variant === "original" || variant === "preview")) {
+      const heicDir = path.join(this.dataDir, "caches", catalogId, "heic");
+      const heicJpeg = path.join(heicDir, `${fileId}.jpg`);
+      if (fs.existsSync(heicJpeg)) return { path: heicJpeg, contentType: "image/jpeg" };
+      // Prefer an existing thumb over a synchronous full-res HEIC decode (can crash under load).
+      const thumb = path.join(cacheDir(this.dataDir, catalogId), `${fileId}.jpg`);
+      if (fs.existsSync(thumb)) return { path: thumb, contentType: "image/jpeg" };
+      try {
+        fs.mkdirSync(heicDir, { recursive: true });
+        await writeDisplayJpeg(abs, row.extension || path.extname(row.name), heicJpeg);
+        return { path: heicJpeg, contentType: "image/jpeg" };
+      } catch (e) {
+        console.error(`[media] on-demand HEIC proxy failed ${abs}:`, e);
+      }
+    }
     return {
       path: abs,
       contentType: guessContentType(row.name),
@@ -2198,6 +3876,8 @@ export class CatalogService {
 
   purge(catalogId: string): void {
     stopWatch(catalogId);
+    // Clear overlay face/tag/file rows before the catalog DB is deleted.
+    this.removeOverlayRowsForCatalog(catalogId);
     const db = this.catalogs.get(catalogId);
     if (db) {
       db.close();
@@ -2293,6 +3973,8 @@ function guessContentType(name: string): string {
       return "image/heic";
     case ".heif":
       return "image/heif";
+    case ".avif":
+      return "image/avif";
     case ".mp4":
     case ".m4v":
       return "video/mp4";
@@ -2300,8 +3982,14 @@ function guessContentType(name: string): string {
       return "video/webm";
     case ".mov":
       return "video/quicktime";
+    case ".3gp":
+      return "video/3gpp";
+    case ".ts":
+      return "video/mp2t";
     case ".mp3":
       return "audio/mpeg";
+    case ".amr":
+      return "audio/amr";
     default:
       return "application/octet-stream";
   }

@@ -118,6 +118,9 @@ export type ItemDetail = ItemSummary & {
   sha256: string | null;
   camera: string | null;
   technical: Record<string, string | number | null>;
+  /** AI-suggested scene tags pending accept/dismiss (kind=llm). */
+  suggestedTags?: Array<{ tag: string; confidence: number | null }>;
+  captionSource?: "user" | "ai" | null;
 };
 
 export type QueryFilter = {
@@ -151,9 +154,21 @@ export type QueryFilter = {
   peopleAny?: string[];
   peopleAll?: string[];
   peopleExclude?: string[];
+  /** Stable person IDs (assigned faces only). Prefer over peopleAny when IDs are known. */
+  personIds?: string[];
+  /** How multiple personIds combine: any = union, all = same photo. Default all when length > 1. */
+  personMatch?: "any" | "all";
+  /** Exclude files that include any of these assigned person IDs. */
+  excludePersonIds?: string[];
+  /** Exact count of distinct assigned people on the file (alone → 1). */
+  mappedPeopleCount?: number;
   alone?: boolean;
+  /** When person name resolution matches multiple people, UI can prompt. */
+  personDisambiguation?: { query: string; optionIds: string[] };
   editedOnly?: boolean;
   backupSource?: "camera" | "messages" | "music";
+  /** When set with backupSource=messages, limit to attachments from one chat. */
+  messageChatId?: string;
   placeQuery?: string;
   placeCountry?: string;
   placeCity?: string;
@@ -164,6 +179,8 @@ export type QueryResult = {
   total: number;
   revision: number;
   reset?: boolean;
+  /** True when knownRevision matched the browse cache; items/mapPoints may be empty. */
+  unchanged?: boolean;
   mapPoints?: Array<{ id: string; lat: number; lon: number }>;
 };
 

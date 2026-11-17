@@ -1,5 +1,6 @@
 import type {
   AlbumSummary,
+  AssistantChatContext,
   AssistantChatResponse,
   CollectionSummary,
   EditDocument,
@@ -64,7 +65,16 @@ export const clientApi = {
     }),
   deleteProfile: (id: string) =>
     api<{ ok: boolean }>(`/api/profiles/${id}`, { method: "DELETE", body: "{}" }),
-  deploymentSettings: () => api<Record<string, unknown>>("/api/deployment/settings"),
+  deploymentSettings: () =>
+    api<{
+      authRequired: boolean;
+      bindAddress: string;
+      anonymousLocalOnly: boolean;
+      sharedSecretConfigured: boolean;
+      automationProfileId: string | null;
+      providers: OauthProviderPublic[];
+      allowList: { id: string; value: string }[];
+    }>("/api/deployment/settings"),
   saveDeployment: (body: Record<string, unknown>) =>
     api<{ ok: boolean }>("/api/deployment/settings", {
       method: "POST",
@@ -75,6 +85,16 @@ export const clientApi = {
       method: "POST",
       body: JSON.stringify(body),
     }),
+  addAllowList: (value: string) =>
+    api<{ ok: boolean; allowList: { id: string; value: string }[] }>("/api/deployment/allow-list", {
+      method: "POST",
+      body: JSON.stringify({ value }),
+    }),
+  removeAllowList: (id: string) =>
+    api<{ ok: boolean; allowList: { id: string; value: string }[] }>(
+      `/api/deployment/allow-list/${encodeURIComponent(id)}`,
+      { method: "DELETE", body: "{}" },
+    ),
   knownPasswords: () =>
     api<{ passwords: { id: string; masked: string }[] }>("/api/known-passwords"),
   addKnownPassword: (password: string) =>
@@ -112,6 +132,11 @@ export const clientApi = {
       method: "DELETE",
       body: JSON.stringify({ mode }),
     }),
+  renameLocation: (locationId: string, label: string) =>
+    api<{ ok: boolean; locationId: string; label: string }>(`/api/locations/${locationId}`, {
+      method: "PATCH",
+      body: JSON.stringify({ label }),
+    }),
   relink: (locationId: string, newPath: string) =>
     api<{ sample: string[] }>("/api/locations/relink", {
       method: "POST",
@@ -119,8 +144,14 @@ export const clientApi = {
     }),
   pauseIndexing: () => api("/api/indexing/pause", { method: "POST", body: "{}" }),
   resumeIndexing: () => api("/api/indexing/resume", { method: "POST", body: "{}" }),
-  query: (filter: QueryFilter) =>
-    api<QueryResult>("/api/query", { method: "POST", body: JSON.stringify({ filter }) }),
+  query: (filter: QueryFilter, opts?: { knownRevision?: number }) =>
+    api<QueryResult>("/api/query", {
+      method: "POST",
+      body: JSON.stringify({
+        filter,
+        ...(opts?.knownRevision != null ? { knownRevision: opts.knownRevision } : {}),
+      }),
+    }),
   item: (id: string) => api<ItemSummary>(`/api/items/${id}`),
   itemDetail: (id: string) => api<ItemDetail>(`/api/items/${id}/detail`),
   patchItem: (id: string, patch: Record<string, unknown>) =>
@@ -157,7 +188,15 @@ export const clientApi = {
     }),
   revertEdit: (id: string) =>
     api<{ ok: boolean }>(`/api/items/${id}/edit/revert`, { method: "POST", body: "{}" }),
-  exportEdit: (id: string, body: { catalogId: string; mode: ExportMode }) =>
+  exportEdit: (
+    id: string,
+    body: {
+      catalogId: string;
+      mode: ExportMode;
+      format?: "jpeg" | "png" | "webp";
+      quality?: number;
+    },
+  ) =>
     api<{ path: string; mode: ExportMode }>(`/api/items/${id}/export`, {
       method: "POST",
       body: JSON.stringify(body),
@@ -211,17 +250,53 @@ export const clientApi = {
       method: "POST",
       body: JSON.stringify(body),
     }),
-  assistantChat: (message: string, selectedIds: string[] = []) =>
+  /** Scan specific photos. Non-photos are ignored. One job per catalog. */
+  analyzeFiles: (files: Array<{ id: string; catalogId: string; kind: string }>) => {
+    const byCatalog = new Map<string, string[]>();
+    for (const file of files) {
+      if (file.kind !== "photo" || !file.id || !file.catalogId) continue;
+      const ids = byCatalog.get(file.catalogId) ?? [];
+      ids.push(file.id);
+      byCatalog.set(file.catalogId, ids);
+    }
+    return Promise.all(
+      [...byCatalog].map(([catalogId, fileIds]) =>
+        clientApi.analyze({
+          catalogId,
+          fileIds,
+          force: true,
+          // Targeted scans must not recluster the whole library (that looks hung).
+          skipCluster: true,
+          steps: { faces: true, embeddings: true, tags: true, captions: false },
+        }),
+      ),
+    );
+  },
+  clusterFaces: (body: Record<string, unknown> = {}) =>
+    api<{ task: TaskProgress }>("/api/ai/cluster", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  autoAssignFaces: (body: { previewOnly?: boolean; likenessPreset?: string } = {}) =>
+    api<{ task: TaskProgress }>("/api/ai/auto-assign", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  assistantChat: (
+    message: string,
+    selectedIds: string[] = [],
+    context?: AssistantChatContext,
+  ) =>
     api<AssistantChatResponse>("/api/assistant/chat", {
       method: "POST",
-      body: JSON.stringify({ message, selectedIds }),
+      body: JSON.stringify({ message, selectedIds, context }),
     }),
-  assistantConfirm: (id: string) =>
+  assistantConfirm: (id: string, opts?: { locationId?: string }) =>
     api<{ ok: boolean; label?: string; message?: string; taskId?: string; moved?: number; groups?: number }>(
       "/api/assistant/confirm",
       {
         method: "POST",
-        body: JSON.stringify({ id }),
+        body: JSON.stringify({ id, locationId: opts?.locationId }),
       },
     ),
   generateMedia: (body: Record<string, unknown>) =>
@@ -229,13 +304,28 @@ export const clientApi = {
       method: "POST",
       body: JSON.stringify(body),
     }),
-  saveGenerated: (body: { url: string; prompt: string }) =>
-    api<{ ok: boolean }>("/api/ai/generate/save", {
+  saveGenerated: (body: { url: string; prompt: string; locationId?: string; fileName?: string }) =>
+    api<{
+      ok: boolean;
+      fileId?: string;
+      uploadId?: string;
+      locationId?: string;
+      relativePath?: string;
+    }>("/api/ai/generate/save", {
       method: "POST",
       body: JSON.stringify(body),
     }),
   tasks: () => api<{ tasks: TaskProgress[] }>("/api/tasks"),
-  people: () => api<{ people: Array<{ id: string; name: string; photoCount: number }> }>("/api/people"),
+  people: () =>
+    api<{
+      people: Array<{
+        id: string;
+        name: string;
+        photoCount: number;
+        thumbnailFaceId?: string | null;
+        hasAvatar?: boolean;
+      }>;
+    }>("/api/people"),
   createPerson: (name: string) =>
     api<{ person: { id: string; name: string } }>("/api/people", {
       method: "POST",
@@ -251,10 +341,138 @@ export const clientApi = {
       method: "POST",
       body: JSON.stringify({ action: "delete", id }),
     }),
+  deleteUnnamedPeople: () =>
+    api<{ deleted: number }>("/api/people", {
+      method: "POST",
+      body: JSON.stringify({ action: "deleteUnnamed" }),
+    }),
+  mergePeople: (sourceId: string, targetId: string) =>
+    api<{ ok: boolean }>("/api/people", {
+      method: "POST",
+      body: JSON.stringify({ action: "merge", sourceId, targetId }),
+    }),
+  setPersonAvatar: (personId: string, faceId: string) =>
+    api<{ ok: boolean }>("/api/people", {
+      method: "POST",
+      body: JSON.stringify({ action: "setAvatar", id: personId, faceId }),
+    }),
+  personFaces: (personId: string) =>
+    api<{
+      thumbnailFaceId: string | null;
+      faceIds: string[];
+      faces: Array<{
+        faceId: string;
+        fileId: string;
+        catalogId: string;
+        x: number;
+        y: number;
+        w: number;
+        h: number;
+        score: number | null;
+        isThumbnail: boolean;
+      }>;
+    }>(`/api/people/${encodeURIComponent(personId)}/faces`),
+  personSimilarFaces: (personId: string, opts: { limit?: number } = {}) => {
+    const qs = new URLSearchParams();
+    if (opts.limit != null) qs.set("limit", String(opts.limit));
+    const q = qs.toString();
+    return api<{
+      faces: Array<{
+        faceId: string;
+        fileId: string;
+        score: number;
+        bucket: "unmatched" | "mismatched";
+        status: string;
+        personId: string | null;
+        personName: string | null;
+      }>;
+    }>(
+      `/api/people/${encodeURIComponent(personId)}/similar-faces${q ? `?${q}` : ""}`,
+    );
+  },
+  personAvatarUrl: (personId: string) =>
+    `/api/people/${encodeURIComponent(personId)}/avatar`,
+  itemFaces: (fileId: string) =>
+    api<{
+      faces: Array<{
+        id: string;
+        fileId: string;
+        catalogId: string;
+        personId: string | null;
+        personName: string | null;
+        status: string;
+        x: number;
+        y: number;
+        w: number;
+        h: number;
+        score: number | null;
+        isThumbnail: boolean;
+        origin: string | null;
+      }>;
+    }>(`/api/items/${encodeURIComponent(fileId)}/faces`),
+  itemPersonTags: (fileId: string) =>
+    api<{
+      people: Array<{ personId: string; personName: string; createdAt: number }>;
+    }>(`/api/items/${encodeURIComponent(fileId)}/person-tags`),
+  tagPersonOnFile: (fileId: string, personId: string) =>
+    api<{ ok: boolean }>("/api/person-tags", {
+      method: "POST",
+      body: JSON.stringify({ fileId, personId, action: "tag" }),
+    }),
+  untagPersonOnFile: (fileId: string, personId: string) =>
+    api<{ ok: boolean }>("/api/person-tags", {
+      method: "POST",
+      body: JSON.stringify({ fileId, personId, action: "untag" }),
+    }),
+  personReferencePhotos: (personId: string, excludeFileId?: string) => {
+    const qs = excludeFileId ? `?excludeFileId=${encodeURIComponent(excludeFileId)}` : "";
+    return api<{
+      photos: Array<{
+        fileId: string;
+        faceId: string;
+        catalogId: string;
+        name: string;
+        isThumbnail: boolean;
+      }>;
+    }>(`/api/people/${encodeURIComponent(personId)}/reference-photos${qs}`);
+  },
+  personPhotos: (
+    personId: string,
+    opts: { limit?: number; offset?: number; sort?: "newest" | "oldest" } = {},
+  ) => {
+    const qs = new URLSearchParams();
+    if (opts.limit != null) qs.set("limit", String(opts.limit));
+    if (opts.offset != null) qs.set("offset", String(opts.offset));
+    if (opts.sort) qs.set("sort", opts.sort);
+    const q = qs.toString();
+    return api<{ items: ItemSummary[]; total: number }>(
+      `/api/people/${encodeURIComponent(personId)}/photos${q ? `?${q}` : ""}`,
+    );
+  },
+  faceCropUrl: (faceId: string) => `/api/faces/${encodeURIComponent(faceId)}/crop`,
+  /** Prefer durable person avatar; fall back to a face crop when provided. */
+  personPortraitUrl: (opts: { personId?: string | null; faceId?: string | null }) => {
+    if (opts.personId) return clientApi.personAvatarUrl(opts.personId);
+    if (opts.faceId) return clientApi.faceCropUrl(opts.faceId);
+    return null;
+  },
   reviewFaces: (filter = "unassigned") =>
-    api<{ faces: Array<{ id: string; fileId: string; status: string; personId: string | null }> }>(
-      `/api/review/faces?filter=${encodeURIComponent(filter)}`,
-    ),
+    api<{
+      faces: Array<{
+        id: string;
+        fileId: string;
+        catalogId: string;
+        status: string;
+        personId: string | null;
+        personName: string | null;
+        x: number;
+        y: number;
+        w: number;
+        h: number;
+        score: number | null;
+        source: "onnx" | "stub";
+      }>;
+    }>(`/api/review/faces?filter=${encodeURIComponent(filter)}`),
   assignFacePerson: (faceId: string, personId: string) =>
     api<{ ok: boolean }>(`/api/faces/${encodeURIComponent(faceId)}/assign`, {
       method: "POST",
@@ -265,6 +483,82 @@ export const clientApi = {
       method: "POST",
       body: JSON.stringify({ personId }),
     }),
+  unassignFacePerson: (faceId: string) =>
+    api<{ ok: boolean }>(`/api/faces/${encodeURIComponent(faceId)}/unassign`, {
+      method: "POST",
+      body: "{}",
+    }),
+  faceMatchSuggestions: (faceId: string) =>
+    api<{
+      matches: Array<{
+        personId: string;
+        personName: string;
+        score: number;
+        certain: boolean;
+        margin?: number;
+      }>;
+    }>(`/api/faces/${encodeURIComponent(faceId)}/matches`),
+  markFaceReviewed: (faceId: string) =>
+    api<{ ok: boolean }>(`/api/faces/${encodeURIComponent(faceId)}/reviewed`, {
+      method: "POST",
+      body: "{}",
+    }),
+  includeFaceBack: (faceId: string) =>
+    api<{ ok: boolean }>(`/api/faces/${encodeURIComponent(faceId)}/include-back`, {
+      method: "POST",
+      body: "{}",
+    }),
+  createManualFace: (body: {
+    fileId: string;
+    x: number;
+    y: number;
+    w: number;
+    h: number;
+    personId?: string | null;
+    catalogId?: string;
+    locationId?: string;
+  }) =>
+    api<{ id: string }>("/api/faces/manual", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  deleteManualFace: (body: { faceId: string; catalogId?: string; locationId?: string }) =>
+    api<{ ok: boolean }>("/api/faces/delete-manual", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  acceptSceneTag: (fileId: string, tag: string) =>
+    api<{ ok: boolean }>("/api/tags/accept", {
+      method: "POST",
+      body: JSON.stringify({ fileId, tag }),
+    }),
+  dismissSceneTag: (fileId: string, tag: string, catalogId?: string) =>
+    api<{ ok: boolean }>("/api/tags/dismiss", {
+      method: "POST",
+      body: JSON.stringify({ fileId, tag, catalogId }),
+    }),
+  markNsfwSafe: (fileId: string, catalogId?: string) =>
+    api<{ ok: boolean }>("/api/nsfw/mark-safe", {
+      method: "POST",
+      body: JSON.stringify({ fileId, catalogId }),
+    }),
+  suggestedTags: () =>
+    api<{ tags: Array<{ fileId: string; tag: string; confidence: number | null }> }>(
+      "/api/tags/suggested",
+    ),
+  reviewBadge: () => api<{ faces: number; tags: number }>("/api/review/badge"),
+  modelInstallStatus: () =>
+    api<{
+      essentialReady: boolean;
+      enhancedReady: boolean;
+      nsfwModelReady: boolean;
+    }>("/api/ai/models/status"),
+  downloadEssentialModels: () =>
+    api<{ task: TaskProgress }>("/api/ai/models/download-essential", { method: "POST", body: "{}" }),
+  downloadEnhancedModels: () =>
+    api<{ task: TaskProgress }>("/api/ai/models/download-enhanced", { method: "POST", body: "{}" }),
+  downloadNsfwModel: () =>
+    api<{ task: TaskProgress }>("/api/ai/models/download-nsfw", { method: "POST", body: "{}" }),
   embedItems: (fileIds: string[], writeGps = false) =>
     api<{ results: Array<{ id: string; ok: boolean; message?: string }> }>("/api/items/embed", {
       method: "POST",
@@ -299,10 +593,107 @@ export const clientApi = {
     api<{ items: Array<{ id: string; title: string; subtitle?: string; dateMs?: number | null }> }>(
       `/api/locations/${locationId}/phone/${category}${search ? `?search=${encodeURIComponent(search)}` : ""}`,
     ),
-  phoneChatMessages: (locationId: string, chatId: string) =>
-    api<{ items: Array<{ id: string; title: string; subtitle?: string; dateMs?: number | null }> }>(
-      `/api/locations/${locationId}/phone/messages/chats/${encodeURIComponent(chatId)}`,
+  phoneResolveMessage: (locationId: string, fileId: string) =>
+    api<{ chatId: string; messageId: string }>(
+      `/api/locations/${locationId}/phone/messages/resolve?fileId=${encodeURIComponent(fileId)}`,
     ),
+  phoneChatMessages: (
+    locationId: string,
+    chatId: string,
+    opts?: {
+      beforeId?: string;
+      afterId?: string;
+      aroundId?: string;
+      aroundFileId?: string;
+      limit?: number;
+    },
+  ) => {
+    const qs = new URLSearchParams();
+    if (opts?.beforeId) qs.set("beforeId", opts.beforeId);
+    if (opts?.afterId) qs.set("afterId", opts.afterId);
+    if (opts?.aroundId) qs.set("aroundId", opts.aroundId);
+    if (opts?.aroundFileId) qs.set("aroundFileId", opts.aroundFileId);
+    if (opts?.limit) qs.set("limit", String(opts.limit));
+    const q = qs.toString();
+    return api<{
+      messages: Array<{
+        id: string;
+        text?: string | null;
+        dateMs?: number | null;
+        isFromMe: boolean;
+        handle?: string | null;
+        partyName?: string | null;
+        service?: string | null;
+        attachments: Array<{
+          id: string;
+          fileName?: string;
+          mimeType?: string | null;
+          fileId?: string | null;
+          kind?: "image" | "video" | "audio" | "other";
+        }>;
+      }>;
+      hasMore: boolean;
+      hasMoreAfter: boolean;
+      items: Array<{ id: string; title: string; subtitle?: string; dateMs?: number | null }>;
+    }>(
+      `/api/locations/${locationId}/phone/messages/chats/${encodeURIComponent(chatId)}${q ? `?${q}` : ""}`,
+    );
+  },
+  phoneChatMedia: (locationId: string, chatId: string) =>
+    api<{
+      items: Array<{
+        id: string;
+        fileName?: string;
+        mimeType?: string | null;
+        fileId?: string | null;
+        kind?: "image" | "video" | "audio" | "other";
+        messageId: string;
+        dateMs?: number | null;
+      }>;
+    }>(`/api/locations/${locationId}/phone/messages/chats/${encodeURIComponent(chatId)}/media`),
+  phoneContact: (locationId: string, contactId: string) =>
+    api<{
+      id: string;
+      displayName: string;
+      fields: Array<{ label: string; value: string }>;
+      phones: Array<{ label: string; value: string }>;
+      emails: Array<{ label: string; value: string }>;
+      chats: Array<{ id: string; title: string; subtitle?: string; dateMs?: number | null }>;
+      media: Array<{
+        id: string;
+        fileName?: string;
+        mimeType?: string | null;
+        fileId?: string | null;
+        kind?: "image" | "video" | "audio" | "other";
+        messageId: string;
+        dateMs?: number | null;
+        chatId: string;
+      }>;
+    }>(`/api/locations/${locationId}/phone/contacts/${encodeURIComponent(contactId)}`),
+  phoneNote: (locationId: string, noteId: string) =>
+    api<{
+      id: string;
+      title: string;
+      text: string;
+      html: string;
+      format: "apple-notes" | "html" | "markdown" | "plain";
+      createdMs?: number | null;
+      modifiedMs?: number | null;
+      folder?: string | null;
+    }>(`/api/locations/${locationId}/phone/notes/${encodeURIComponent(noteId)}`),
+  phoneCalendarEvent: (locationId: string, eventId: string) =>
+    api<{
+      id: string;
+      title: string;
+      startMs?: number | null;
+      endMs?: number | null;
+      allDay?: boolean;
+      location?: string | null;
+      notes?: string | null;
+      notesHtml?: string | null;
+      calendarName?: string | null;
+      fields: Array<{ label: string; value: string }>;
+    }>(`/api/locations/${locationId}/phone/calendar/${encodeURIComponent(eventId)}`),
   phoneAppChats: (locationId: string, app: "whatsapp" | "telegram") =>
     api<{ items: Array<{ id: string; title: string; subtitle?: string }> }>(
       `/api/locations/${locationId}/phone/apps/${app}/chats`,
@@ -320,8 +711,6 @@ export const clientApi = {
     api<{
       groups: Array<{ id: string; kind: string; fileIds: string[]; keeperId: string | null }>;
     }>("/api/duplicates/scan", { method: "POST", body: JSON.stringify(body) }),
-  findSimilar: (fileId: string) =>
-    api<{ fileIds: string[] }>(`/api/items/${fileId}/similar`, { method: "POST", body: "{}" }),
   sendCopyPlan: (body: {
     locationId: string;
     fileIds: string[];
@@ -417,6 +806,23 @@ export const clientApi = {
     api<{ collection: CollectionSummary }>("/api/collections", {
       method: "POST",
       body: JSON.stringify({ name }),
+    }),
+  patchCollection: (id: string, body: { albumIds?: string[]; name?: string }) =>
+    api<{ ok: boolean }>(`/api/collections/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    }),
+  deleteCollection: (id: string) =>
+    api<{ ok: boolean }>(`/api/collections/${id}`, { method: "DELETE", body: "{}" }),
+  mergeBackupExport: (locationIds: string[], outDir?: string) =>
+    api<{ outDir: string; fileCount: number; deduped: number; locationCount: number }>(
+      "/api/export/merge-backups",
+      { method: "POST", body: JSON.stringify({ locationIds, outDir }) },
+    ),
+  findSimilar: (fileId: string, catalogId: string) =>
+    api<{ fileIds: string[] }>(`/api/items/${fileId}/similar`, {
+      method: "POST",
+      body: JSON.stringify({ catalogId }),
     }),
   smartAlbums: () => api<{ smartAlbums: SmartAlbumSummary[] }>("/api/smart-albums"),
   createSmartAlbum: (name: string, filter: QueryFilter) =>

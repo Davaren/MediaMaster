@@ -61,6 +61,9 @@ export function migrateCatalogDb(db: CatalogDb): void {
     );
     CREATE INDEX IF NOT EXISTS idx_face_file ON face_detection(file_id);
   `);
+  if (!hasColumn(db, "face_detection", "origin")) {
+    db.exec(`ALTER TABLE face_detection ADD COLUMN origin TEXT`);
+  }
 }
 
 export function migrateOverlayDb(db: CatalogDb): void {
@@ -124,6 +127,8 @@ export function migrateOverlayDb(db: CatalogDb): void {
       id TEXT PRIMARY KEY,
       name TEXT NOT NULL,
       thumbnail_face_id TEXT,
+      avatar_embedding BLOB,
+      avatar_updated_at INTEGER,
       created_at INTEGER NOT NULL
     );
     CREATE TABLE IF NOT EXISTS face_assignment (
@@ -163,7 +168,32 @@ export function migrateOverlayDb(db: CatalogDb): void {
       payload_json TEXT NOT NULL,
       updated_at INTEGER NOT NULL
     );
+    CREATE INDEX IF NOT EXISTS idx_face_assignment_person ON face_assignment(person_id);
+    CREATE INDEX IF NOT EXISTS idx_face_assignment_status ON face_assignment(status);
+    CREATE TABLE IF NOT EXISTS person_file_tag (
+      file_id TEXT NOT NULL,
+      person_id TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      PRIMARY KEY (file_id, person_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_person_file_tag_person ON person_file_tag(person_id);
   `);
+  const tables = db.prepare(`SELECT name FROM sqlite_master WHERE type='table'`).all() as {
+    name: string;
+  }[];
+  const tableNames = new Set(tables.map((t) => t.name));
+  if (tableNames.has("overlay") && !hasColumn(db, "overlay", "caption_source")) {
+    db.exec(`ALTER TABLE overlay ADD COLUMN caption_source TEXT`);
+  }
+  if (tableNames.has("overlay_tag") && !hasColumn(db, "overlay_tag", "confidence")) {
+    db.exec(`ALTER TABLE overlay_tag ADD COLUMN confidence REAL`);
+  }
+  if (tableNames.has("person") && !hasColumn(db, "person", "avatar_embedding")) {
+    db.exec(`ALTER TABLE person ADD COLUMN avatar_embedding BLOB`);
+  }
+  if (tableNames.has("person") && !hasColumn(db, "person", "avatar_updated_at")) {
+    db.exec(`ALTER TABLE person ADD COLUMN avatar_updated_at INTEGER`);
+  }
 }
 
 export function migrateCatalogExtras(db: CatalogDb): void {

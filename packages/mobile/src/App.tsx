@@ -4,10 +4,11 @@
  * Gated off: organize, repair, phone backup, People.
  */
 import { useEffect, useMemo, useState } from "react";
-import { MOBILE_ADJUSTMENTS, MOBILE_EDITOR_TOOLS, parseSearchHub } from "@mediamaster/shared";
+import { MOBILE_ADJUSTMENTS, MOBILE_EDITOR_TOOLS, libraryFilter } from "@mediamaster/shared";
 import type { EditDocument } from "@mediamaster/shared";
 import { emptyEditDocument } from "@mediamaster/shared";
 import { createPhotoLibrary, type PhotoLibrary, type PhotoLibraryItem } from "./photoLibrary.js";
+import { findExactDuplicates } from "./duplicates.js";
 import {
   readMobileUploadFlags,
   writeMobileUploadFlags,
@@ -34,6 +35,8 @@ export function MobileApp() {
   const [autoUpload, setAutoUpload] = useState(() => loadUploadFlags().autoUpload);
   const [unmeteredOnly, setUnmeteredOnly] = useState(() => loadUploadFlags().unmeteredOnly);
   const [dupMode, setDupMode] = useState<"exact" | "similar">("exact");
+  const [dupGroups, setDupGroups] = useState<Array<{ key: string; names: string[] }>>([]);
+  const [dupMsg, setDupMsg] = useState<string | null>(null);
   const [assistantQuery, setAssistantQuery] = useState("");
   const [assistantChat, setAssistantChat] = useState<Array<{ role: "user" | "assistant"; text: string }>>([]);
   const [galleryMsg, setGalleryMsg] = useState<string | null>(null);
@@ -183,9 +186,38 @@ export function MobileApp() {
             <option value="exact">Exact</option>
             <option value="similar">Similar</option>
           </select>
-          <button type="button" onClick={() => alert(`Scan ${dupMode} duplicates on device (Capacitor hook).`)}>
+          <button
+            type="button"
+            onClick={() => {
+              if (dupMode === "similar") {
+                setDupMsg(
+                  "Similar-photo hashing on device is optional and not enabled (no GPL deps).",
+                );
+                setDupGroups([]);
+                return;
+              }
+              const groups = findExactDuplicates(items);
+              setDupGroups(
+                groups.map((g) => ({
+                  key: g.key,
+                  names: g.items.map((i) => i.name),
+                })),
+              );
+              setDupMsg(
+                groups.length
+                  ? `Found ${groups.length} exact group${groups.length === 1 ? "" : "s"}`
+                  : "No exact duplicates (same name + size)",
+              );
+            }}
+          >
             Scan
           </button>
+          {dupMsg ? <p>{dupMsg}</p> : null}
+          <ul>
+            {dupGroups.map((g) => (
+              <li key={g.key}>{g.names.join(", ")}</li>
+            ))}
+          </ul>
         </section>
       )}
 
@@ -228,7 +260,7 @@ export function MobileApp() {
               onClick={() => {
                 const q = assistantQuery.trim();
                 if (!q) return;
-                const filter = parseSearchHub(q);
+                const filter = libraryFilter(q);
                 const summary = Object.keys(filter).length
                   ? `Search ready: ${Object.entries(filter)
                       .map(([key, value]) => `${key}=${String(value)}`)

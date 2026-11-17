@@ -17,7 +17,7 @@ export type EmbedFields = {
 
 const SKIP_EXT = new Set([".heic", ".heif", ".gif", ".bmp"]);
 const STILL_EXT = new Set([".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff", ".avif"]);
-const VIDEO_EXT = new Set([".mp4", ".mov", ".m4v", ".webm", ".mkv"]);
+const VIDEO_EXT = new Set([".mp4", ".mov", ".m4v", ".webm", ".mkv", ".3gp", ".ts"]);
 
 export function canEmbedPath(absPath: string, readOnlyLocation: boolean): {
   ok: boolean;

@@ -60,6 +60,50 @@ export function rejectFacePersonInOverlay(overlay: CatalogDb, faceId: string, pe
     .run(serializeExcludedPersonIds(excluded), clearPerson ? 1 : 0, clearPerson ? 1 : 0, faceId);
 }
 
+/**
+ * Mark a face as reviewed so clustering will not move it.
+ * If a person is already assigned, keep that assignment (do not clear the person).
+ * With no person, leave the face unknown under status `reviewed`.
+ */
+export function markFaceReviewedInOverlay(overlay: CatalogDb, faceId: string): void {
+  ensureFaceAssignmentRow(overlay, faceId);
+  const row = overlay
+    .prepare(`SELECT person_id FROM face_assignment WHERE face_id = ?`)
+    .get(faceId) as { person_id: string | null } | undefined;
+  if (row?.person_id) {
+    overlay
+      .prepare(`UPDATE face_assignment SET status = 'assigned', score = NULL WHERE face_id = ?`)
+      .run(faceId);
+    return;
+  }
+  overlay
+    .prepare(
+      `UPDATE face_assignment SET person_id = NULL, status = 'reviewed', score = NULL WHERE face_id = ?`,
+    )
+    .run(faceId);
+}
+
+/** Return a reviewed face to the unassigned pool so clustering can suggest again. */
+export function includeFaceBackInOverlay(overlay: CatalogDb, faceId: string): void {
+  ensureFaceAssignmentRow(overlay, faceId);
+  overlay
+    .prepare(
+      `UPDATE face_assignment SET status = 'unassigned', person_id = NULL, score = NULL
+       WHERE face_id = ? AND status = 'reviewed'`,
+    )
+    .run(faceId);
+}
+
+/** Clear person without adding exclusions (unlike reject). */
+export function unassignFacePersonInOverlay(overlay: CatalogDb, faceId: string): void {
+  ensureFaceAssignmentRow(overlay, faceId);
+  overlay
+    .prepare(
+      `UPDATE face_assignment SET person_id = NULL, status = 'unassigned', score = NULL WHERE face_id = ?`,
+    )
+    .run(faceId);
+}
+
 /** Returns true when an auto-assign step may set this person on the face. */
 export function tryAutoAssignFaceInOverlay(overlay: CatalogDb, faceId: string, personId: string): boolean {
   ensureFaceAssignmentRow(overlay, faceId);

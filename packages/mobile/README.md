@@ -7,13 +7,17 @@ Capacitor shell for the spec §20 device gallery subset.
 ```bash
 npm run build -w @mediamaster/mobile    # typecheck
 npm run typecheck -w @mediamaster/mobile
-npm run test -w @mediamaster/mobile     # fixture library + settings persistence
+npm run test -w @mediamaster/mobile     # fixture library + settings + duplicates
 ```
 
-## Device photo library (Phase 11)
+## Device photo library
 
-- **Windows / dev:** set `MEDIAMASTER_DEVICE_LIBRARY` to a folder of JPEG/PNG files. The mobile package uses the fixture `PhotoLibrary` adapter to list and thumbnail those files without Capacitor.
-- **Device builds:** the default adapter is a Capacitor stub until native Media/Photos plugins are linked. A pass on a real phone or tablet is still required to validate permissions and performance.
+| Adapter | When | SPDX / notes |
+| --- | --- | --- |
+| `FixturePhotoLibrary` | `MEDIAMASTER_DEVICE_LIBRARY` set (Windows/dev) | N/A — local folder of JPEG/PNG |
+| `CapacitorPhotoLibrary` | Device builds | Optional MIT `@capacitor/camera` for permission prompts only. **Full gallery listing is blocked** until a permissive Photos/Media plugin is chosen and passes `npm run check:licenses`. Do not add copyleft (GPL/AGPL) plugins. |
+
+A real device permission + performance pass is still required before calling mobile done.
 
 ## Usage
 
@@ -22,8 +26,8 @@ npm run test -w @mediamaster/mobile     # fixture library + settings persistence
 3. From this package: `npx cap add android` / `ios` (first time), then `npx cap sync`.
 4. Open in Android Studio or Xcode via `npx cap open android` / `ios`.
 
-The default export is `MobileApp` from `src/App.tsx` — gallery, reduced editor, duplicates, theme, and light assistant. Organize, repair, phone backup, and People are intentionally omitted on mobile.
+The default export is `MobileApp` from `src/App.tsx` — gallery, reduced editor, duplicates (exact name+size), theme, and light assistant. Organize, repair, phone backup, and People are intentionally omitted on mobile.
 
 ## Auto-upload
 
-Enable in the in-app Settings tab. When Capacitor network plugins are linked, respect **unmetered-only** when configured.
+Enable in the in-app Settings tab. When Capacitor network plugins are linked, respect **unmetered-only** when configured. Auto-upload remains default off (Q21).

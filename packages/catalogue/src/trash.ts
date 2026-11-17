@@ -173,6 +173,11 @@ export function permanentDelete(opts: {
   opts.catalogDb.prepare(`DELETE FROM file WHERE id = ?`).run(row.file_id);
   opts.overlayDb.prepare(`DELETE FROM overlay WHERE file_id = ?`).run(row.file_id);
   opts.overlayDb.prepare(`DELETE FROM overlay_tag WHERE file_id = ?`).run(row.file_id);
+  try {
+    opts.overlayDb.prepare(`DELETE FROM person_file_tag WHERE file_id = ?`).run(row.file_id);
+  } catch {
+    /* table missing on older overlays */
+  }
   opts.overlayDb.prepare(`DELETE FROM album_item WHERE file_id = ?`).run(row.file_id);
   opts.overlayDb.prepare(`DELETE FROM recently_deleted WHERE id = ?`).run(row.id);
   opts.catalogDb.prepare(`INSERT INTO change_log(file_id, hint) VALUES (?, 'remove')`).run(row.file_id);

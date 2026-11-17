@@ -3,10 +3,14 @@ import {
   apiError,
   readAssistantCapabilities,
   type AssistantAction,
+  type AssistantChatContext,
   type AssistantChatResponse,
+  type AssistantLibraryRef,
+  type AssistantSelectedMedia,
   type QueryFilter,
   type QueryResult,
 } from "@mediamaster/shared";
+import { loadAnalyzeSettings } from "./analyzeSettings.js";
 import { defaultProfileSettings, type DeploymentDb } from "./db/deployment.js";
 import { readSecret } from "./secrets.js";
 import { toSessionResponse, type SessionRow } from "./session.js";
@@ -41,7 +45,11 @@ function profileSettings(db: DeploymentDb, profileId: string): Record<string, un
   const row = db.prepare(`SELECT json FROM profile_setting WHERE profile_id = ?`).get(profileId) as
     | { json: string }
     | undefined;
-  return { ...defaultProfileSettings(), ...(row ? (JSON.parse(row.json) as Record<string, unknown>) : {}) };
+  return {
+    ...defaultProfileSettings(),
+    ...(row ? (JSON.parse(row.json) as Record<string, unknown>) : {}),
+    ...loadAnalyzeSettings(db),
+  };
 }
 
 function catalogIds(db: DeploymentDb, profileId: string): string[] {
@@ -72,7 +80,11 @@ export async function handleAssistantChat(opts: {
   dataDir: string;
 }): Promise<void> {
   const { req, res, db, workers, session, dataDir } = opts;
-  const body = (await readJson(req)) as { message?: string; selectedIds?: string[] };
+  const body = (await readJson(req)) as {
+    message?: string;
+    selectedIds?: string[];
+    context?: AssistantChatContext;
+  };
   const message = body.message?.trim() || "";
   if (!message) {
     send(res, 400, apiError("invalid", "message required"));
@@ -84,6 +96,7 @@ export async function handleAssistantChat(opts: {
   const selectedIds = Array.isArray(body.selectedIds)
     ? body.selectedIds.filter((id) => typeof id === "string").slice(0, 12)
     : [];
+  const context = normalizeChatContext(body.context, selectedIds, db, session.active_profile_id);
   const apiKey =
     readSecret(db, dataDir, stringOrNull(settings.assistantChatApiKeyPtr)) ||
     readSecret(db, dataDir, stringOrNull(settings.remoteLlmApiKeyPtr)) ||
@@ -105,6 +118,9 @@ export async function handleAssistantChat(opts: {
         systemPrompt,
       },
       selectedIds,
+      context,
+      catalogIds: catalogIds(db, session.active_profile_id),
+      restriction: view.restriction,
     }),
   });
   const turn = (await aiRes.json()) as AssistantChatResponse;
@@ -143,6 +159,7 @@ export async function handleAssistantChat(opts: {
     restriction: view.restriction,
     selectedIds,
     message,
+    locationId: context.locationId,
   });
 
   if (enriched.confirmAction && !caps.confirmDestructive) {
@@ -158,6 +175,7 @@ export async function handleAssistantChat(opts: {
         profileId: session.active_profile_id,
         role: view.role,
         action: confirmedBody.action,
+        locationId: context.locationId,
       });
       enriched = {
         ...enriched,
@@ -179,7 +197,7 @@ export async function handleAssistantConfirm(opts: {
   session: SessionRow;
 }): Promise<void> {
   const { req, res, db, workers, session } = opts;
-  const body = (await readJson(req)) as { id?: string };
+  const body = (await readJson(req)) as { id?: string; locationId?: string };
   if (!body.id) {
     send(res, 400, apiError("invalid", "id required"));
     return;
@@ -204,6 +222,7 @@ export async function handleAssistantConfirm(opts: {
     profileId: session.active_profile_id,
     role: view.role,
     action: confirmedBody.action,
+    locationId: typeof body.locationId === "string" ? body.locationId : undefined,
   });
   send(res, 200, {
     ok: executed.ok !== false,
@@ -215,6 +234,72 @@ export async function handleAssistantConfirm(opts: {
   });
 }
 
+function normalizeChatContext(
+  raw: AssistantChatContext | undefined,
+  selectedIds: string[],
+  db: DeploymentDb,
+  profileId: string,
+): AssistantChatContext {
+  const librariesFromClient = Array.isArray(raw?.libraries)
+    ? raw!.libraries
+        .filter((l): l is AssistantLibraryRef => Boolean(l && typeof l.id === "string" && typeof l.label === "string"))
+        .slice(0, 48)
+        .map((l) => ({
+          id: l.id,
+          label: l.label,
+          kind: typeof l.kind === "string" ? l.kind : undefined,
+          fileCount: typeof l.fileCount === "number" ? l.fileCount : undefined,
+        }))
+    : [];
+  const libraries =
+    librariesFromClient.length > 0
+      ? librariesFromClient
+      : (
+          db
+            .prepare(
+              `SELECT id, label, kind FROM profile_mount WHERE profile_id = ? ORDER BY sort_order, label`,
+            )
+            .all(profileId) as Array<{ id: string; label: string; kind: string }>
+        ).map((m) => ({ id: m.id, label: m.label, kind: m.kind }));
+
+  const locationId =
+    typeof raw?.locationId === "string" && raw.locationId.trim() ? raw.locationId.trim() : undefined;
+  let locationLabel =
+    typeof raw?.locationLabel === "string" && raw.locationLabel.trim()
+      ? raw.locationLabel.trim()
+      : undefined;
+  if (locationId && !locationLabel) {
+    locationLabel = libraries.find((l) => l.id === locationId)?.label;
+  }
+
+  const selectedMedia = Array.isArray(raw?.selectedMedia)
+    ? raw!.selectedMedia
+        .filter((m): m is AssistantSelectedMedia => Boolean(m && typeof m.id === "string" && typeof m.name === "string"))
+        .slice(0, 12)
+        .map((m) => ({
+          id: m.id,
+          name: m.name,
+          kind: typeof m.kind === "string" ? m.kind : "photo",
+          caption: typeof m.caption === "string" ? m.caption : m.caption ?? null,
+          captureTime: typeof m.captureTime === "number" ? m.captureTime : null,
+        }))
+    : selectedIds.map((id) => ({ id, name: id, kind: "photo", caption: null, captureTime: null }));
+
+  const focusedMediaId =
+    typeof raw?.focusedMediaId === "string" && raw.focusedMediaId.trim()
+      ? raw.focusedMediaId.trim()
+      : undefined;
+
+  return {
+    locationId,
+    locationLabel,
+    libraries,
+    selectedMedia: selectedMedia.length ? selectedMedia : undefined,
+    hasImageTarget: Boolean(raw?.hasImageTarget) || Boolean(focusedMediaId),
+    focusedMediaId,
+  };
+}
+
 async function enrichTurn(
   turn: AssistantChatResponse,
   ctx: {
@@ -224,16 +309,22 @@ async function enrichTurn(
     restriction: string;
     selectedIds: string[];
     message: string;
+    locationId?: string;
   },
 ): Promise<AssistantChatResponse> {
   if (turn.tool === "queryLibrary" && turn.filter) {
-    const queried = await queryLibrary(ctx, turn.filter);
+    const filter =
+      ctx.locationId && !turn.filter.locationId
+        ? { ...turn.filter, locationId: ctx.locationId }
+        : turn.filter;
+    const queried = await queryLibrary(ctx, filter);
     if (queried) {
       const count = queried.total;
-      const word = noun(turn.filter, count);
+      const word = noun(filter, count);
       const counting = /\bhow many\b|\bcount\b/i.test(ctx.message);
       return {
         ...turn,
+        filter,
         resultCount: count,
         sampleIds: queried.items.slice(0, 6).map((item) => item.id),
         reply: counting
@@ -246,7 +337,10 @@ async function enrichTurn(
   }
 
   if (turn.tool === "listLibrary") {
-    if (/\b(location|folder)/i.test(ctx.message)) {
+    const wantLocations =
+      turn.listKind === "locations" ||
+      (turn.listKind !== "people" && /\b(location|folder)/i.test(ctx.message));
+    if (wantLocations) {
       const mounts = ctx.db
         .prepare(`SELECT id, label, kind FROM profile_mount WHERE profile_id = ? ORDER BY sort_order, label`)
         .all(ctx.profileId) as Array<{ id: string; label: string; kind: string }>;
@@ -282,7 +376,10 @@ async function enrichTurn(
   }
 
   if (turn.tool === "describeMedia" && ctx.selectedIds.length) {
-    const described = await describeSelection(ctx);
+    const described = await describeSelection({
+      ...ctx,
+      message: turn.findSimilar ? `${ctx.message} similar` : ctx.message,
+    });
     if (described) return { ...turn, ...described };
   }
 
@@ -368,25 +465,55 @@ async function runAssistantAction(opts: {
   profileId: string;
   role: string;
   action: AssistantAction;
+  locationId?: string;
 }): Promise<{ ok?: boolean; message?: string; taskId?: string; moved?: number; groups?: number }> {
   const { db, workers, profileId, role, action } = opts;
   if (role === "viewer" && action !== "animate") {
     return { ok: false, message: "This profile can view the library, but it cannot run that action." };
   }
   if (action === "analyze") {
+    let catalogId: string | undefined;
+    let locationId = opts.locationId;
+    if (locationId) {
+      catalogId = (
+        db
+          .prepare(`SELECT catalog_id FROM profile_mount WHERE id = ? AND profile_id = ?`)
+          .get(locationId, profileId) as { catalog_id: string } | undefined
+      )?.catalog_id;
+    }
+    if (!catalogId) {
+      const mounts = db
+        .prepare(`SELECT id, catalog_id FROM profile_mount WHERE profile_id = ?`)
+        .all(profileId) as Array<{ id: string; catalog_id: string }>;
+      if (mounts.length === 1) {
+        locationId = mounts[0]!.id;
+        catalogId = mounts[0]!.catalog_id;
+      }
+    }
+    if (!catalogId) {
+      return {
+        ok: false,
+        message: "Pick a library location first, then ask me to analyze that folder.",
+      };
+    }
     const res = await workers.ai("/jobs/analyze", {
       method: "POST",
       body: JSON.stringify({
         profileId,
+        catalogId,
+        locationId,
         steps: { faces: true, embeddings: true, tags: true, captions: false },
       }),
     });
     const body = (await res.json()) as { task?: { id: string } };
     return res.ok
-      ? { ok: true, message: "Analysis started. Progress shows in Tasks.", taskId: body.task?.id }
+      ? { ok: true, message: "Location analysis started. Progress shows in Tasks.", taskId: body.task?.id }
       : { ok: false, message: "Analysis could not be started." };
   }
   if (action === "animate") {
+    const settings = profileSettings(db, profileId);
+    const endpoint =
+      String(settings.comfyVideoUrl || "").trim() || "http://127.0.0.1:8188";
     const res = await workers.ai("/jobs/generate", {
       method: "POST",
       body: JSON.stringify({
@@ -394,6 +521,17 @@ async function runAssistantAction(opts: {
         mode: "video",
         prompt: "Animate the selected photo",
         useLastGenerated: false,
+        provider: String(settings.videoGenProvider || "comfyui"),
+        endpoint,
+        model: String(settings.comfyVideoModel || "").trim() || "minimax-h3",
+        workflowPreset: String(settings.comfyVideoModel || "").trim() || "minimax-h3",
+        checkpoint: String(settings.comfyVideoCheckpoint || "").trim() || undefined,
+        referenceCheckpoint:
+          String(settings.comfyVideoReferenceCheckpoint || "").trim() || undefined,
+        clipName: String(settings.comfyVideoClip || "").trim() || undefined,
+        vaeName: String(settings.comfyVideoVae || "").trim() || undefined,
+        clipVisionName: String(settings.comfyVideoClipVision || "").trim() || undefined,
+        customWorkflowPath: String(settings.comfyVideoWorkflowPath || "").trim() || undefined,
       }),
     });
     const body = (await res.json()) as { task?: { id: string } };

@@ -69,12 +69,14 @@ CREATE TABLE IF NOT EXISTS overlay (
   gps_lat REAL,
   gps_lon REAL,
   gps_cleared INTEGER NOT NULL DEFAULT 0,
-  archived INTEGER NOT NULL DEFAULT 0
+  archived INTEGER NOT NULL DEFAULT 0,
+  caption_source TEXT
 );
 CREATE TABLE IF NOT EXISTS overlay_tag (
   file_id TEXT NOT NULL,
   tag TEXT NOT NULL,
   kind TEXT NOT NULL,
+  confidence REAL,
   PRIMARY KEY (file_id, tag, kind)
 );
 CREATE TABLE IF NOT EXISTS nsfw_dismissal (

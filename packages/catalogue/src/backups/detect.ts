@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { iosBackupIsEncrypted, readIosDeviceName } from "./iosPlist.js";
 
 export type BackupKind =
   | "ios"
@@ -24,7 +25,21 @@ export type BackupDetection = {
  */
 export function detectBackupRoot(rootPath: string): BackupDetection | null {
   const root = path.resolve(rootPath);
-  if (!fs.existsSync(root) || !fs.statSync(root).isDirectory()) return null;
+  if (!fs.existsSync(root)) return null;
+
+  const st = fs.statSync(root);
+  // Direct path to an Android backup archive
+  if (st.isFile() && root.toLowerCase().endsWith(".ab")) {
+    const locked = isAndroidAbEncrypted(root);
+    return {
+      kind: "android_ab",
+      indexesLibraryMedia: true,
+      locked,
+      label: locked ? "Android backup (locked)" : "Android backup (.ab)",
+      markers: [path.basename(root)],
+    };
+  }
+  if (!st.isDirectory()) return null;
 
   const has = (...parts: string[]) => fs.existsSync(path.join(root, ...parts));
   const markers: string[] = [];
@@ -42,12 +57,12 @@ export function detectBackupRoot(rootPath: string): BackupDetection | null {
   }
 
   // Google Takeout — structured data only (contacts/calendar/mail/Keep).
-  // Do not list every name in a photo folder; a full readdir blocks the catalogue.
+  // Prefer explicit Takeout markers; require Mail+Contacts+Calendar together so a
+  // lone Mail folder cannot steal an iOS/Android tree.
   if (
     has("Takeout") ||
-    has("Mail") ||
-    (has("Contacts") && has("Calendar")) ||
-    dirHasMatch(root, (name) => /^takeout-/i.test(name), 200)
+    dirHasMatch(root, (name) => /^takeout-/i.test(name), 200) ||
+    (has("Mail") && has("Contacts") && has("Calendar"))
   ) {
     markers.push("Takeout");
     return {
@@ -71,32 +86,53 @@ export function detectBackupRoot(rootPath: string): BackupDetection | null {
     };
   }
 
-  // Modern iOS Finder/iTunes backup
-  if (has("Manifest.db") && (has("Info.plist") || has("Manifest.plist"))) {
+  // Modern iOS Finder/iTunes backup (Manifest.db + any status/info plist)
+  if (has("Manifest.db") && (has("Info.plist") || has("Manifest.plist") || has("Status.plist"))) {
     markers.push("Manifest.db");
-    const locked = has("Manifest.plist") && looksEncryptedIos(root);
+    const locked = iosBackupIsEncrypted(root);
     return {
       kind: "ios",
       indexesLibraryMedia: true,
       locked,
-      label: locked ? "iOS backup (locked)" : "iOS backup",
+      label: iosBackupLabel(root, locked, "iOS backup"),
       markers,
     };
   }
 
-  // Legacy iOS mbdb
-  if (has("Manifest.mbdb") && has("Manifest.mbdx")) {
+  // Legacy iOS mbdb — Manifest.mbdx was only present on some early builds;
+  // real iTunes backups often ship Manifest.mbdb + Info/Manifest.plist alone.
+  if (
+    has("Manifest.mbdb") &&
+    (has("Info.plist") || has("Manifest.plist") || has("Manifest.mbdx") || has("Status.plist"))
+  ) {
     markers.push("Manifest.mbdb");
+    const locked = iosBackupIsEncrypted(root);
     return {
       kind: "ios_legacy",
       indexesLibraryMedia: true,
-      locked: false,
-      label: "iOS backup (legacy)",
+      locked,
+      label: iosBackupLabel(root, locked, "iOS backup (legacy)"),
       markers,
     };
   }
 
-  // Android .ab file sitting in folder or path itself is .ab
+  // Very old iOS: .mdinfo / .mdbackup sidecars next to blobs
+  if (
+    (has("Info.plist") || has("Manifest.plist") || has("Status.plist")) &&
+    dirHasMatch(root, (name) => /\.(mdinfo|mdbackup)$/i.test(name), 500)
+  ) {
+    markers.push("mdinfo");
+    const locked = iosBackupIsEncrypted(root);
+    return {
+      kind: "ios_legacy",
+      indexesLibraryMedia: true,
+      locked,
+      label: iosBackupLabel(root, locked, "iOS backup (legacy)"),
+      markers,
+    };
+  }
+
+  // Android .ab file sitting in folder
   const abFile = findAndroidAb(root);
   if (abFile) {
     markers.push(path.basename(abFile));
@@ -110,7 +146,7 @@ export function detectBackupRoot(rootPath: string): BackupDetection | null {
     };
   }
 
-  // Extracted Android tree
+  // Extracted Android tree / ADB backup extract / OEM copies
   if (
     has("data") ||
     has("apps") ||
@@ -121,7 +157,10 @@ export function detectBackupRoot(rootPath: string): BackupDetection | null {
     const androidish =
       has(path.join("data", "data")) ||
       has("apps") ||
-      (has("DCIM") && (has("Android") || has("WhatsApp")));
+      has("shared") ||
+      (has("DCIM") && (has("Android") || has("WhatsApp") || has("Download"))) ||
+      has("com.android.providers.telephony") ||
+      has("com.android.providers.contacts");
     if (androidish || has("backup.ab") || has("_manifest")) {
       markers.push("android-tree");
       return {
@@ -137,15 +176,11 @@ export function detectBackupRoot(rootPath: string): BackupDetection | null {
   return null;
 }
 
-function looksEncryptedIos(root: string): boolean {
-  try {
-    const plist = fs.readFileSync(path.join(root, "Manifest.plist"));
-    // Heuristic: encrypted backups include IsEncrypted / BackupKeyBag
-    const text = plist.toString("latin1");
-    return /IsEncrypted[\s\S]{0,40}true/i.test(text) || text.includes("BackupKeyBag");
-  } catch {
-    return false;
-  }
+/** Prefer the device/phone name from Info.plist when labeling iOS backups. */
+function iosBackupLabel(root: string, locked: boolean, fallback: string): string {
+  const deviceName = readIosDeviceName(root);
+  const base = deviceName || fallback;
+  return locked ? `${base} (locked)` : base;
 }
 
 export function findAndroidAb(root: string): string | null {
@@ -153,19 +188,23 @@ export function findAndroidAb(root: string): string | null {
     return root;
   }
   let found: string | null = null;
-  dirHasMatch(root, (name) => {
-    if (!name.toLowerCase().endsWith(".ab")) return false;
-    const p = path.join(root, name);
-    try {
-      if (fs.statSync(p).isFile()) {
-        found = p;
-        return true;
+  dirHasMatch(
+    root,
+    (name) => {
+      if (!name.toLowerCase().endsWith(".ab")) return false;
+      const p = path.join(root, name);
+      try {
+        if (fs.statSync(p).isFile()) {
+          found = p;
+          return true;
+        }
+      } catch {
+        /* ignore */
       }
-    } catch {
-      /* ignore */
-    }
-    return false;
-  }, 200);
+      return false;
+    },
+    200,
+  );
   return found;
 }
 
@@ -199,13 +238,14 @@ const SKIP_DIR_NAMES = new Set([
 /**
  * Find phone-backup / export roots under a folder mount (spec §5.2 nested mounts).
  * Includes the folder itself when it is a backup, plus descendants up to maxDepth.
+ * maxDepth 0 (default) means uncapped.
  */
 export async function findNestedBackupRoots(
   folderPath: string,
   opts: { maxDepth?: number; limit?: number; includeRoot?: boolean } = {},
 ): Promise<Array<{ path: string; detection: BackupDetection }>> {
   const root = path.resolve(folderPath);
-  const maxDepth = opts.maxDepth ?? 4;
+  const maxDepth = opts.maxDepth ?? 0;
   const limit = opts.limit ?? 50;
   const includeRoot = opts.includeRoot !== false;
   const out: Array<{ path: string; detection: BackupDetection }> = [];
@@ -225,7 +265,7 @@ export async function findNestedBackupRoots(
     const { dir, depth } = queue.shift()!;
     // Let browse/query requests run. A deep sync walk resets those connections.
     await new Promise((r) => setImmediate(r));
-    if (depth >= maxDepth) continue;
+    if (maxDepth > 0 && depth >= maxDepth) continue;
     let names: string[];
     try {
       names = readDirCapped(dir, 5000);
@@ -236,13 +276,13 @@ export async function findNestedBackupRoots(
       if (out.length >= limit) break;
       if (SKIP_DIR_NAMES.has(name.toLowerCase())) continue;
       const child = path.join(dir, name);
-      let st: fs.Stats;
+      let childSt: fs.Stats;
       try {
-        st = fs.lstatSync(child);
+        childSt = fs.lstatSync(child);
       } catch {
         continue;
       }
-      if (st.isSymbolicLink() || !st.isDirectory()) continue;
+      if (childSt.isSymbolicLink() || !childSt.isDirectory()) continue;
       const hit = detectBackupRoot(child);
       if (hit) {
         // Avoid duplicating the root entry

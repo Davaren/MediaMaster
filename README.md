@@ -69,12 +69,14 @@ On gateway start, `oauth.local.json` is read from `MEDIAMASTER_OAUTH_FILE`, `<da
 
 ## Face models (not bundled)
 
-Essential face detection loads user-supplied ONNX weights when both exist under `%LOCALAPPDATA%\MediaMaster\models` (or `MEDIAMASTER_DATA_DIR\models`):
+Download Essential and Enhanced ONNX libraries from **Settings → AI**. Files land under `%LOCALAPPDATA%\MediaMaster\models` (or `MEDIAMASTER_DATA_DIR\models`):
 
-- `blazeface.onnx`
-- `face-embed-essential.onnx`
+- Essential: `blazeface.onnx`, `face-embed-essential.onnx` (~5 MB)
+- Enhanced: `auraface/scrfd_10g_bnkps.onnx`, `auraface/glintr100.onnx` (~280 MB)
 
-Weights are not shipped in git (license and size). Without them, analysis still writes a deterministic stub face so People review works. `onnxruntime-node` is loaded dynamically when weights are present; if the import fails, detection falls back to the stub and the analyse job continues.
+**Cloud** face tier uses a local Ollama (OpenAI-compatible) vision model for boxes; download Essential models to embed those crops for clustering. AWS/Azure providers are reserved but not configured in this build.
+
+Weights are not shipped in git (license and size). Without them, analysis still writes a deterministic stub face so People review works. Install optional `onnxruntime-node` (and `sharp` if missing) for on-device inference; if the import fails, detection falls back to the stub.
 
 ## Catalog backup
 

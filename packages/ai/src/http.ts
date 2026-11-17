@@ -75,31 +75,72 @@ export function createAiServer(queue: AiQueue, token: string): http.Server {
       if (req.method === "POST" && url.pathname === "/jobs/cluster") {
         const body = (await readJson(req)) as {
           profileId?: string;
+          catalogId?: string;
           preset?: "strict" | "balanced" | "lenient" | "custom";
+          autoAssign?: boolean;
         };
         if (!body.profileId) {
           send(res, 400, apiError("invalid", "profileId required"));
           return;
         }
-        send(res, 200, { task: queue.startCluster(body.profileId, body.preset) });
+        send(res, 200, {
+          task: queue.startCluster(body.profileId, body.preset ?? "balanced", {
+            catalogId: body.catalogId,
+            autoAssign: !!body.autoAssign,
+          }),
+        });
         return;
       }
 
       if (req.method === "POST" && url.pathname === "/jobs/auto-assign") {
-        const body = (await readJson(req)) as { profileId?: string; previewOnly?: boolean };
+        const body = (await readJson(req)) as {
+          profileId?: string;
+          catalogId?: string;
+          previewOnly?: boolean;
+          likenessPreset?: "strict" | "balanced" | "lenient" | "custom";
+        };
         if (!body.profileId) {
           send(res, 400, apiError("invalid", "profileId required"));
           return;
         }
-        send(res, 200, { task: queue.startAutoAssign(body.profileId, !!body.previewOnly) });
+        send(res, 200, {
+          task: queue.startAutoAssign(body.profileId, !!body.previewOnly, {
+            catalogId: body.catalogId,
+            likenessPreset: body.likenessPreset,
+          }),
+        });
         return;
       }
 
       if (req.method === "POST" && url.pathname === "/jobs/generate") {
-        const body = (await readJson(req)) as GenerateOptions;
+        const body = (await readJson(req)) as GenerateOptions & { referenceIds?: string[] };
         if (!body.profileId || !body.prompt || !body.mode) {
           send(res, 400, apiError("invalid", "profileId, mode, prompt required"));
           return;
+        }
+        const refs = Array.isArray(body.referenceIds) ? body.referenceIds : [];
+        if (refs.length > 7) {
+          send(res, 400, apiError("invalid", "At most 7 reference photos are allowed"));
+          return;
+        }
+        if (body.mode === "video") {
+          const preset = String(body.workflowPreset || body.model || "").trim();
+          const provider = body.provider || "comfyui";
+          const knownVideo =
+            !preset ||
+            preset === "wan-video" ||
+            preset === "minimax-h3" ||
+            preset === "face-swap-video" ||
+            preset.startsWith("wan-video") ||
+            preset.startsWith("minimax");
+          if ((provider !== "comfyui" && provider !== "xai") || !knownVideo) {
+            send(
+              res,
+              400,
+              apiError("video_preset_unavailable", "Video preset is not available for this provider"),
+            );
+            return;
+          }
         }
         send(res, 200, { task: queue.startGenerate(body) });
         return;
@@ -112,6 +153,9 @@ export function createAiServer(queue: AiQueue, token: string): http.Server {
           capabilities?: import("@mediamaster/shared").AssistantCapabilities;
           chatEndpoint?: { url?: string; model?: string; apiKey?: string; systemPrompt?: string };
           selectedIds?: string[];
+          context?: import("@mediamaster/shared").AssistantChatContext;
+          catalogIds?: string[];
+          restriction?: string;
         };
         if (!body.profileId || !body.message) {
           send(res, 400, apiError("invalid", "profileId and message required"));
@@ -124,6 +168,9 @@ export function createAiServer(queue: AiQueue, token: string): http.Server {
             capabilities: body.capabilities,
             chatEndpoint: body.chatEndpoint,
             selectedIds: body.selectedIds,
+            context: body.context,
+            catalogIds: body.catalogIds,
+            restriction: body.restriction,
           }),
         );
         return;
@@ -141,6 +188,41 @@ export function createAiServer(queue: AiQueue, token: string): http.Server {
 
       if (req.method === "GET" && url.pathname === "/likeness-presets") {
         send(res, 200, { presets: queue.likenessPresets() });
+        return;
+      }
+
+      if (req.method === "GET" && url.pathname === "/models/status") {
+        send(res, 200, queue.modelInstallStatus());
+        return;
+      }
+
+      if (req.method === "POST" && url.pathname === "/models/download-essential") {
+        const body = (await readJson(req)) as { profileId?: string };
+        if (!body.profileId) {
+          send(res, 400, apiError("invalid", "profileId required"));
+          return;
+        }
+        send(res, 200, { task: queue.startDownloadEssential(body.profileId) });
+        return;
+      }
+
+      if (req.method === "POST" && url.pathname === "/models/download-enhanced") {
+        const body = (await readJson(req)) as { profileId?: string };
+        if (!body.profileId) {
+          send(res, 400, apiError("invalid", "profileId required"));
+          return;
+        }
+        send(res, 200, { task: queue.startDownloadEnhanced(body.profileId) });
+        return;
+      }
+
+      if (req.method === "POST" && url.pathname === "/models/download-nsfw") {
+        const body = (await readJson(req)) as { profileId?: string };
+        if (!body.profileId) {
+          send(res, 400, apiError("invalid", "profileId required"));
+          return;
+        }
+        send(res, 200, { task: queue.startDownloadNsfw(body.profileId) });
         return;
       }
 
